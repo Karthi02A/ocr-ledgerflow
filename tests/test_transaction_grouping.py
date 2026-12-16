@@ -1,0 +1,258 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tempfile
+
+from engine.accounting import _flatten_doc, interpret_and_validate_accounting
+from engine.grouper import create_voucher_group, merge_vouchers, split_voucher
+from engine.transaction_grouping import (
+    ROLE_CONTINUATION_PAGE,
+    ROLE_DELIVERY_NOTE,
+    ROLE_INWARD_CHECKLIST,
+    ROLE_PRIMARY_INVOICE,
+    analyze_and_group_vouchers,
+    classify_page_role,
+    confirm_suggested_group,
+    consolidate_transaction_pages,
+    evaluate_page_pair,
+    extract_linking_signals,
+)
+
+
+def _page_doc(doc_type: str, fields: list[tuple[str, str]], raw_text: str = "", tables: list | None = None) -> dict:
+    return {
+        "document_type": doc_type,
+        "fields": [{"original_label": k, "raw_value": v, "normalized_value": v} for k, v in fields],
+        "tables": tables or [],
+        "raw_ocr": {"raw_text": raw_text},
+        "review_required": False,
+    }
+
+
+def _make_group_env(tmp: Path, specs: list[tuple[str, dict]]):
+    groups_dir = tmp / "voucher_groups"
+    upload_dir = tmp / "uploads"
+    audit_path = tmp / "grouping_audit.jsonl"
+    records = []
+    for idx, (fname, ext_doc) in enumerate(specs):
+        fid = f"f_{idx + 1}"
+        fdir = upload_dir / fid
+        fdir.mkdir(parents=True, exist_ok=True)
+        (fdir / "page_0.jpg").write_bytes(b"fake-jpg")
+        grp = create_voucher_group(
+            label=fname,
+            pages=[{"file_id": fid, "page_idx": 0, "filename": fname}],
+            groups_dir=groups_dir,
+            upload_dir=upload_dir,
+            audit_path=audit_path,
+        )
+        records.append({"voucher_id": grp["voucher_id"], "group": grp, "extracted": ext_doc})
+    return records, groups_dir, upload_dir, audit_path
+
+
+def test_1_invoice_plus_inward_checklist():
+    inv = _page_doc("Tax Invoice", [
+        ("Supplier Name", "Unique Copiers & Services"),
+        ("Invoice No", "197"),
+        ("Dated", "20-Aug-2025"),
+        ("Total Amount", "2006.00"),
+    ])
+    inw = _page_doc("Material Inward Check List", [
+        ("Supplier Name", "Unique Copiers & Services"),
+        ("Original Commercial Inv rec/Not Rec", "197/Received"),
+        ("Purchase Entry Date", "10-09-2025"),
+        ("Amount", "2006"),
+    ])
+    assert classify_page_role(inv) == ROLE_PRIMARY_INVOICE
+    assert classify_page_role(inw) == ROLE_INWARD_CHECKLIST
+
+    with tempfile.TemporaryDirectory() as tmp:
+        recs, gdir, udir, apath = _make_group_env(Path(tmp), [("inv197.jpg", inv), ("inw197.jpg", inw)])
+        res = analyze_and_group_vouchers(recs, groups_dir=gdir, upload_dir=udir, audit_path=apath)
+        assert len(res["auto_merged"]) == 1
+        assert res["counts"] == {"page_count": 2, "document_count": 2, "accounting_transaction_count": 1}
+
+        cons = consolidate_transaction_pages([inv, inw], document_id="tx_197")
+        assert cons["primary_role"] == ROLE_PRIMARY_INVOICE
+        assert cons["page_count"] == 2 and cons["document_count"] == 2 and cons["accounting_transaction_count"] == 1
+        assert len(cons["supporting_documents"]) == 1
+        # Accounting flatten uses primary invoice without duplicating inward amount
+        dt, flds, _, _ = _flatten_doc(cons)
+        assert dt == "Tax Invoice" and len(flds) == 4
+        print("TG1 PASS: Invoice + Inward Checklist auto-grouped & consolidated cleanly.")
+
+
+def test_2_invoice_plus_delivery_note():
+    inv = _page_doc("Tax Invoice", [
+        ("Supplier Name", "Unique Copiers & Services"),
+        ("Invoice No", "203"),
+        ("Delivery Note", "DN-88"),
+        ("Total Amount", "708.00"),
+    ])
+    dn = _page_doc("Delivery Note", [
+        ("Supplier Name", "Unique Copiers & Services"),
+        ("Delivery Note", "DN-88"),
+        ("Total Amount", "708.00"),
+    ])
+    assert classify_page_role(dn) == ROLE_DELIVERY_NOTE
+    s_inv = extract_linking_signals(inv)
+    s_dn = extract_linking_signals(dn)
+    ev = evaluate_page_pair(s_inv, s_dn, is_adjacent=True)
+    assert ev["decision"] == "auto_group" and ev["confidence"] == "high"
+    print("TG2 PASS: Invoice + Delivery Note matched via DN-88 + party + amount.")
+
+
+def test_3_multipage_invoice_continuation():
+    p1 = _page_doc("Tax Invoice", [
+        ("Supplier Name", "Alpha Traders"),
+        ("Invoice No", "INV-500"),
+        ("Total Amount", "5000.00"),
+    ], raw_text="Tax Invoice Page 1 of 2")
+    p2 = _page_doc("Tax Invoice", [
+        ("Invoice No", "INV-500"),
+        ("Particulars", "Item B"),
+    ], raw_text="Page 2 of 2 continued")
+    assert classify_page_role(p2) == ROLE_CONTINUATION_PAGE
+
+    with tempfile.TemporaryDirectory() as tmp:
+        recs, gdir, udir, apath = _make_group_env(Path(tmp), [("p1.jpg", p1), ("p2.jpg", p2)])
+        res = analyze_and_group_vouchers(recs, groups_dir=gdir, upload_dir=udir, audit_path=apath)
+        assert len(res["auto_merged"]) == 1
+        # 2 pages of 1 document = 1 accounting transaction
+        assert res["counts"] == {"page_count": 2, "document_count": 1, "accounting_transaction_count": 1}
+        print("TG3 PASS: Multi-page invoice continuation -> page_count=2, document_count=1, tx_count=1.")
+
+
+def test_4_two_unrelated_invoices_identical_amounts_and_po():
+    inv1 = _page_doc("Tax Invoice", [
+        ("Supplier Name", "Unique Copiers & Services"),
+        ("Invoice No", "197"),
+        ("Order No", "PO-10"),
+        ("Total Amount", "2006.00"),
+    ])
+    inv2 = _page_doc("Tax Invoice", [
+        ("Supplier Name", "Unique Copiers & Services"),
+        ("Invoice No", "198"),
+        ("Order No", "PO-10"),
+        ("Total Amount", "2006.00"),
+    ])
+    ev = evaluate_page_pair(extract_linking_signals(inv1), extract_linking_signals(inv2), is_adjacent=True)
+    assert ev["decision"] == "keep_separate"
+    print("TG4 PASS: Two PRIMARY_INVOICE docs with identical amount & PO kept separate.")
+
+
+def test_5_different_supplier_names_kept_separate():
+    inv = _page_doc("Tax Invoice", [
+        ("Supplier Name", "Unique Copiers & Services"),
+        ("Invoice No", "197"),
+        ("Total Amount", "2006.00"),
+    ])
+    inw = _page_doc("Material Inward Check List", [
+        ("Supplier Name", "Beta Stationers Pvt Ltd"),
+        ("Invoice No", "197"),
+        ("Amount", "2006.00"),
+    ])
+    ev = evaluate_page_pair(extract_linking_signals(inv), extract_linking_signals(inw), is_adjacent=True)
+    assert ev["decision"] == "keep_separate"
+    print("TG5 PASS: Different supplier names kept separate.")
+
+
+def test_6_conflicting_invoice_numbers_and_identifier_type_isolation():
+    inv = _page_doc("Tax Invoice", [
+        ("Supplier Name", "Unique Copiers"),
+        ("Invoice No", "197"),
+        ("Order No", "200"),
+        ("Total Amount", "2006.00"),
+    ])
+    inw_conflict = _page_doc("Material Inward Check List", [
+        ("Supplier Name", "Unique Copiers"),
+        ("Invoice No", "199"),
+        ("Amount", "2006.00"),
+    ])
+    ev1 = evaluate_page_pair(extract_linking_signals(inv), extract_linking_signals(inw_conflict), is_adjacent=True)
+    assert ev1["decision"] == "keep_separate"
+
+    # Safeguard 1: Invoice No 200 on inward must NOT match Order No 200 on invoice
+    inw_cross_id = _page_doc("Material Inward Check List", [
+        ("Supplier Name", "Unique Copiers"),
+        ("Invoice No", "200"),
+        ("Amount", "2006.00"),
+    ])
+    ev2 = evaluate_page_pair(extract_linking_signals(inv), extract_linking_signals(inw_cross_id), is_adjacent=True)
+    assert ev2["decision"] == "keep_separate"
+    print("TG6 PASS: Conflicting invoice numbers and cross-type ID collisions kept separate.")
+
+
+def test_7_and_8_missing_invoice_number_requires_human_confirmation_and_stale_guard():
+    inv = _page_doc("Tax Invoice", [
+        ("Supplier Name", "Unique Copiers & Services"),
+        ("Invoice No", "197"),
+        ("Dated", "20-Aug-2025"),
+        ("Total Amount", "2006.00"),
+    ])
+    inw_no_inv = _page_doc("Material Inward Check List", [
+        ("Purchase Entry Date", "10-09-2025"),
+        ("Amount", "2006.00"),
+    ])
+    with tempfile.TemporaryDirectory() as tmp:
+        recs, gdir, udir, apath = _make_group_env(Path(tmp), [("inv.jpg", inv), ("inw.jpg", inw_no_inv)])
+        res = analyze_and_group_vouchers(recs, groups_dir=gdir, upload_dir=udir, audit_path=apath)
+        assert len(res["auto_merged"]) == 0
+        assert len(res["suggested_groups"]) == 1
+        sug = res["suggested_groups"][0]
+        assert sug["requires_confirmation"] is True and sug["confidence"] == "medium"
+
+        # Confirm once -> succeeds
+        conf = confirm_suggested_group(
+            voucher_ids=sug["voucher_ids"],
+            expected_page_keys=sug["expected_page_keys"],
+            groups_dir=gdir,
+            upload_dir=udir,
+            audit_path=apath,
+        )
+        assert conf["status"] == "confirmed_and_merged" and conf["voucher"]["page_count"] == 2
+
+        # Duplicate / stale confirmation -> must fail cleanly
+        try:
+            confirm_suggested_group(
+                voucher_ids=sug["voucher_ids"],
+                expected_page_keys=sug["expected_page_keys"],
+                groups_dir=gdir,
+                upload_dir=udir,
+                audit_path=apath,
+            )
+            assert False, "Expected stale confirmation ValueError"
+        except ValueError:
+            pass
+        print("TG7 & TG8 PASS: Missing invoice_no -> suggested_group; confirm once works; stale confirm blocked.")
+
+
+def test_9_manual_split_and_merge_after_auto_grouping():
+    inv = _page_doc("Tax Invoice", [("Supplier Name", "Unique Copiers"), ("Invoice No", "197"), ("Total Amount", "2006")])
+    inw = _page_doc("Material Inward Check List", [("Supplier Name", "Unique Copiers"), ("Invoice No", "197"), ("Amount", "2006")])
+    with tempfile.TemporaryDirectory() as tmp:
+        recs, gdir, udir, apath = _make_group_env(Path(tmp), [("inv.jpg", inv), ("inw.jpg", inw)])
+        res = analyze_and_group_vouchers(recs, groups_dir=gdir, upload_dir=udir, audit_path=apath)
+        merged_id = res["auto_merged"][0]["merged_voucher_id"]
+
+        # Manual split after auto-grouping
+        parts = split_voucher(merged_id, 0, groups_dir=gdir, upload_dir=udir, audit_path=apath)
+        assert len(parts) == 2
+
+        # Manual merge back
+        remerged = merge_vouchers([parts[0]["voucher_id"], parts[1]["voucher_id"]], groups_dir=gdir, upload_dir=udir, audit_path=apath)
+        assert remerged["page_count"] == 2
+        print("TG9 PASS: Manual split and merge work cleanly after auto-grouping.")
+
+
+if __name__ == "__main__":
+    test_1_invoice_plus_inward_checklist()
+    test_2_invoice_plus_delivery_note()
+    test_3_multipage_invoice_continuation()
+    test_4_two_unrelated_invoices_identical_amounts_and_po()
+    test_5_different_supplier_names_kept_separate()
+    test_6_conflicting_invoice_numbers_and_identifier_type_isolation()
+    test_7_and_8_missing_invoice_number_requires_human_confirmation_and_stale_guard()
+    test_9_manual_split_and_merge_after_auto_grouping()
+    print("ALL TRANSACTION GROUPING TESTS (TG1-TG9) PASSED")

@@ -1,0 +1,28 @@
+<!-- UNVERIFIED DRY-RUN TEMPLATE ONLY: Requires StockItem + Unit masters (0 exist in Voucher OCR Demo) -->
+<ENVELOPE>
+  <HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>
+  <BODY>
+    <IMPORTDATA>
+      <REQUESTDESC>
+        <REPORTNAME>Vouchers</REPORTNAME>
+        <STATICVARIABLES><SVCURRENTCOMPANY>Voucher OCR Demo</SVCURRENTCOMPANY></STATICVARIABLES>
+      </REQUESTDESC>
+      <REQUESTDATA>
+        <TALLYMESSAGE xmlns:UDF="TallyUDF">
+          <VOUCHER VCHTYPE="Physical Stock" ACTION="Create" OBJVIEW="Inventory Voucher View">
+            <DATE>20260402</DATE>
+            <VOUCHERTYPENAME>Physical Stock</VOUCHERTYPENAME>
+            <REFERENCE>VOCR-EXAMPLE-PHYSTK</REFERENCE>
+            <NARRATION>Stage 5 dry-run Physical Stock fixture (requires inventory masters)</NARRATION>
+            <INVENTORYENTRIESIN.LIST>
+              <STOCKITEMNAME>REQUIRES_STOCK_ITEM</STOCKITEMNAME>
+              <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
+              <ACTUALQTY>10 Nos</ACTUALQTY>
+              <BILLEDQTY>10 Nos</BILLEDQTY>
+            </INVENTORYENTRIESIN.LIST>
+          </VOUCHER>
+        </TALLYMESSAGE>
+      </REQUESTDATA>
+    </IMPORTDATA>
+  </BODY>
+</ENVELOPE>

@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Document &amp; Voucher OCR — Review Extracted Data</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body class="review-body">
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">OCR</div>
+      <div>
+        <h1>AI Document &amp; Voucher OCR</h1>
+        <p class="subtitle">Verify extracted values alongside the original document</p>
+      </div>
+    </div>
+
+    <nav class="nav-steps" aria-label="Workflow pages">
+      <a id="navUploadLink" class="nav-pill" href="/">1. Upload &amp; Process</a>
+      <a class="nav-pill active" href="/review">2. Review Extracted Data</a>
+    </nav>
+
+    <div class="topbar-actions">
+      <a id="btnBackToUpload" class="btn btn-secondary btn-sm" href="/">Back to upload</a>
+      <a id="btnExportBatchXlsx" class="btn btn-primary btn-sm hidden" download>Export Excel</a>
+      <a id="btnExportBatchCsv" class="btn btn-secondary btn-sm hidden" download>Export CSV</a>
+      <a id="btnExportBatchJson" class="btn btn-secondary btn-sm hidden" download>Export JSON</a>
+    </div>
+  </header>
+
+  <section class="queue-strip">
+    <div class="btn-group">
+      <button id="btnPrevDoc" class="btn btn-secondary btn-sm" disabled>&larr; Prev</button>
+      <select id="docSelect" aria-label="Select document" style="width:auto;min-width:240px;max-width:340px;">
+        <option value="">No active batch loaded</option>
+      </select>
+      <button id="btnNextDoc" class="btn btn-secondary btn-sm" disabled>Next &rarr;</button>
+    </div>
+
+    <div class="filter-tabs" role="tablist" aria-label="Document filter">
+      <button class="filter-tab active" data-filter="all">All (<span id="cntAll" class="tabular">0</span>)</button>
+      <button class="filter-tab" data-filter="review_required">Review Required (<span id="cntNeeds" class="tabular">0</span>)</button>
+      <button class="filter-tab" data-filter="reviewed">Reviewed (<span id="cntReviewed" class="tabular">0</span>)</button>
+    </div>
+
+    <div class="btn-group">
+      <span id="docStatusBadge" class="badge badge-muted">-</span>
+      <span id="dirtyBadge" class="badge badge-warn hidden">Unsaved edits</span>
+    </div>
+  </section>
+
+  <div id="reviewAlert" class="alert alert-error hidden" style="margin: 8px 16px 0;"></div>
+
+  <main class="review-split">
+    <!-- LEFT: ORIGINAL DOCUMENT VIEWER -->
+    <section class="viewer-pane">
+      <div class="viewer-header">
+        <div>
+          <strong id="viewerTitle">No document selected</strong>
+          <span id="viewerSub" class="muted" style="margin-left:8px;font-size:12px;"></span>
+        </div>
+        <div class="btn-group">
+          <button id="btnZoomOut" class="btn btn-secondary btn-sm" title="Zoom out">&minus;</button>
+          <span id="zoomLabel" class="muted tabular" style="font-size:12px;">Fit</span>
+          <button id="btnZoomIn" class="btn btn-secondary btn-sm" title="Zoom in">+</button>
+          <button id="btnZoomReset" class="btn btn-secondary btn-sm">Fit</button>
+          <button id="btnDocPrevPage" class="btn btn-secondary btn-sm" disabled>&larr;</button>
+          <span id="docPageLabel" class="muted tabular" style="font-size:12px;">Page 1 / 1</span>
+          <button id="btnDocNextPage" class="btn btn-secondary btn-sm" disabled>&rarr;</button>
+        </div>
+      </div>
+
+      <div class="viewer-canvas">
+        <img id="docImage" class="hidden" alt="Original document page" style="max-width:100%;" />
+        <p id="viewerEmpty" class="muted">Upload and extract documents on Page 1 to review them here.</p>
+      </div>
+    </section>
+
+    <!-- RIGHT: CLEAN SECTION & TABLE EXTRACTED DATA (IMAGE 4 STRUCTURE) -->
+    <section class="editor-pane">
+      <div class="viewer-header">
+        <div>
+          <strong>Extracted Data</strong>
+          <span id="docTitleInline" class="muted" style="margin-left:8px;font-size:12px;"></span>
+        </div>
+        <div class="btn-group">
+          <button id="btnAddField" type="button" class="btn btn-secondary btn-sm" disabled>+ Add field</button>
+          <a id="btnExportDocXlsx" class="btn btn-secondary btn-sm hidden" download>Doc Excel</a>
+          <a id="btnExportDocCsv" class="btn btn-secondary btn-sm hidden" download>Doc CSV</a>
+          <a id="btnExportDocJson" class="btn btn-secondary btn-sm hidden" download>Doc JSON</a>
+        </div>
+      </div>
+
+      <div id="extractedContainer" class="editor-scroll">
+        <p class="muted">Select a document to view its extracted sections and tables.</p>
+      </div>
+
+      <footer class="editor-footer">
+        <div class="field" style="min-width:200px;flex:1;max-width:340px;">
+          <input id="fReviewNote" type="text" placeholder="Optional review note" aria-label="Optional review note" />
+        </div>
+        <div class="btn-group">
+          <button id="btnSaveCorrections" type="button" class="btn btn-secondary" disabled>Save changes</button>
+          <button id="btnMarkReviewed" type="button" class="btn btn-success" disabled>Mark reviewed</button>
+        </div>
+      </footer>
+    </section>
+  </main>
+
+  <script src="/static/review.js"></script>
+</body>
+</html>

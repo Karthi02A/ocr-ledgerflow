@@ -1,0 +1,44 @@
+{
+  "models": [
+    {
+      "name": "Gemini 3.5 Flash-Lite",
+      "provider": "gemini",
+      "model_id": "gemini-3.5-flash-lite",
+      "input_cost_per_1m": 0.30,
+      "output_cost_per_1m": 2.50
+    },
+    {
+      "name": "Gemini 3.8 Flash",
+      "provider": "gemini",
+      "model_id": "gemini-3.8-flash",
+      "input_cost_per_1m": 0.75,
+      "output_cost_per_1m": 3.75
+    },
+    {
+      "name": "Ollama GLM-OCR",
+      "provider": "ollama",
+      "model_id": "glm-ocr:latest",
+      "input_cost_per_1m": 0.0,
+      "output_cost_per_1m": 0.0
+    }
+  ],
+  "vouchers": [
+    {
+      "id": "inward_checklist_page3",
+      "path": "sample_vouchers/Voucher Pdf - 1 - 10 vouchers and invoice _page-0003.jpg",
+      "critical_fields": {
+        "purchase_entry_date": "2025-09-10",
+        "total_amount": 2006.0
+      },
+      "must_be_blank": ["order_no_and_date"]
+    },
+    {
+      "id": "tax_invoice_page4",
+      "path": "sample_vouchers/Voucher Pdf - 1 - 10 vouchers and invoice _page-0004.jpg",
+      "critical_fields": {
+        "invoice_no": "197",
+        "total_amount": 2006.0
+      }
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+# Environment & secrets (keep template .env.example)
+.env
+.env.*
+!.env.example
+
+# Python virtual environment & bytecode caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Application runtime data (keep data/tally_settings.json and data/custom_models.json)
+data/uploads/
+data/batches/
+data/accounting_prep/
+data/voucher_groups/
+data/cache/
+data/benchmarks/
+data/vouchers/
+data/*.jsonl
+data/upload_index.json
+data/task_grouping_report.md
+
+# Tally POC runtime exports, snapshots, and locks (keep .md reports)
+tally_integration_poc/output/*.json
+tally_integration_poc/output/*.xml
+tally_integration_poc/output/*.lock
+
+# Local editor / OS artifacts
+.vscode/
+.DS_Store
+Thumbs.db

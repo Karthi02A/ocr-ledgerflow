@@ -1,0 +1,38 @@
+<!-- UNVERIFIED DRY-RUN TEMPLATE ONLY: Requires StockItem + Unit masters (0 exist in Voucher OCR Demo) -->
+<ENVELOPE>
+  <HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>
+  <BODY>
+    <IMPORTDATA>
+      <REQUESTDESC>
+        <REPORTNAME>Vouchers</REPORTNAME>
+        <STATICVARIABLES><SVCURRENTCOMPANY>Voucher OCR Demo</SVCURRENTCOMPANY></STATICVARIABLES>
+      </REQUESTDESC>
+      <REQUESTDATA>
+        <TALLYMESSAGE xmlns:UDF="TallyUDF">
+          <VOUCHER VCHTYPE="Stock Journal" ACTION="Create" OBJVIEW="Inventory Voucher View">
+            <DATE>20260402</DATE>
+            <VOUCHERTYPENAME>Stock Journal</VOUCHERTYPENAME>
+            <REFERENCE>VOCR-EXAMPLE-STKJRNL</REFERENCE>
+            <NARRATION>Stage 5 dry-run Stock Journal fixture (requires inventory masters)</NARRATION>
+            <INVENTORYENTRIESOUT.LIST>
+              <STOCKITEMNAME>REQUIRES_SOURCE_ITEM</STOCKITEMNAME>
+              <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
+              <RATE>100.00/Nos</RATE>
+              <AMOUNT>500.00</AMOUNT>
+              <ACTUALQTY>5 Nos</ACTUALQTY>
+              <BILLEDQTY>5 Nos</BILLEDQTY>
+            </INVENTORYENTRIESOUT.LIST>
+            <INVENTORYENTRIESIN.LIST>
+              <STOCKITEMNAME>REQUIRES_TARGET_ITEM</STOCKITEMNAME>
+              <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
+              <RATE>100.00/Nos</RATE>
+              <AMOUNT>-500.00</AMOUNT>
+              <ACTUALQTY>5 Nos</ACTUALQTY>
+              <BILLEDQTY>5 Nos</BILLEDQTY>
+            </INVENTORYENTRIESIN.LIST>
+          </VOUCHER>
+        </TALLYMESSAGE>
+      </REQUESTDATA>
+    </IMPORTDATA>
+  </BODY>
+</ENVELOPE>

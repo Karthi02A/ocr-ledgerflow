@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Voucher OCR &amp; Tally Import</title>
+  <link rel="stylesheet" href="/static/styles.css?v=20261216" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- PERMANENT DARK NAVY LEFT SIDEBAR (EXACTLY 6 SECTIONS) -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-icon">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
+            <path d="M2 17l10 5 10-5"></path>
+            <path d="M2 12l10 5 10-5"></path>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">Voucher OCR &amp;</div>
+          <div class="brand-title">Tally Import</div>
+        </div>
+      </div>
+
+      <nav class="sidebar-nav" aria-label="Main navigation">
+        <button class="nav-item active" data-screen="dashboard">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path><polyline points="9 22 9 12 15 12 15 22"></polyline></svg>
+          <span>Dashboard</span>
+        </button>
+        <button class="nav-item" data-screen="upload">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
+          <span>Upload Documents</span>
+        </button>
+        <button class="nav-item" data-screen="review">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
+          <span>Extraction &amp; Review</span>
+        </button>
+        <button class="nav-item" data-screen="accounting">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="2" width="16" height="20" rx="2"></rect><line x1="8" y1="6" x2="16" y2="6"></line><line x1="8" y1="10" x2="16" y2="10"></line><line x1="8" y1="14" x2="12" y2="14"></line></svg>
+          <span>Accounting Preparation</span>
+        </button>
+        <button class="nav-item" data-screen="tally">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 1 21 5 17 9"></polyline><path d="M3 11V9a4 4 0 0 1 4-4h14"></path><polyline points="7 23 3 19 7 15"></polyline><path d="M21 13v2a4 4 0 0 1-4 4H3"></path></svg>
+          <span>Tally Import</span>
+        </button>
+        <button class="nav-item" data-screen="settings">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+          <span>Settings</span>
+        </button>
+      </nav>
+    </aside>
+
+    <!-- MAIN CONTENT WORKSPACE -->
+    <div class="main-area">
+      <header class="page-topbar">
+        <div>
+          <h1 id="screenTitle">Dashboard</h1>
+          <p id="screenSubtitle" class="subtitle">Batch overview, document grouping report, and workflow status</p>
+        </div>
+        <div class="topbar-badges">
+          <span id="envModelBadge" class="badge badge-info">Loading model...</span>
+          <span id="tallyConnBadge" class="badge badge-muted">Tally: Checking...</span>
+        </div>
+      </header>
+
+      <div id="globalAlert" class="alert alert-error hidden"></div>
+
+      <!-- SCREEN 1: DASHBOARD -->
+      <section id="screen-dashboard" class="screen active">
+        <div class="kpi-grid">
+          <div class="kpi-card"><span class="kpi-label">Total Uploaded Pages</span><strong id="dPages" class="kpi-val">0</strong></div>
+          <div class="kpi-card"><span class="kpi-label">Identified Documents</span><strong id="dDocs" class="kpi-val">0</strong></div>
+          <div class="kpi-card"><span class="kpi-label">Accounting Transactions</span><strong id="dTx" class="kpi-val">0</strong></div>
+          <div class="kpi-card"><span class="kpi-label">Auto-Grouped</span><strong id="dAuto" class="kpi-val text-success">0</strong></div>
+          <div class="kpi-card"><span class="kpi-label">Needs Confirmation</span><strong id="dSug" class="kpi-val text-warn">0</strong></div>
+          <div class="kpi-card"><span class="kpi-label">Kept Separate</span><strong id="dSep" class="kpi-val">0</strong></div>
+          <div class="kpi-card"><span class="kpi-label">Pending Reviews</span><strong id="dPendRev" class="kpi-val text-warn">0</strong></div>
+          <div class="kpi-card"><span class="kpi-label">Ready for Accounting</span><strong id="dReadyAcc" class="kpi-val">0</strong></div>
+          <div class="kpi-card"><span class="kpi-label">Ready for Tally</span><strong id="dReadyTally" class="kpi-val text-purple">0</strong></div>
+          <div class="kpi-card"><span class="kpi-label">Imported to Tally</span><strong id="dImported" class="kpi-val text-success">0</strong></div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card">
+            <div class="card-header">
+              <h2>Document Grouping Report</h2>
+              <button id="btnDashRefresh" class="btn btn-secondary btn-sm">Refresh</button>
+            </div>
+            <div id="dashGroupingReport" class="stack-sm">
+              <p class="muted">No batch analyzed yet.</p>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Recent Batch Activity</h2>
+              <button class="btn btn-primary btn-sm" onclick="switchScreen('upload')">+ New Upload</button>
+            </div>
+            <table class="data-table">
+              <thead>
+                <tr><th>Batch ID</th><th>Files</th><th>Status</th><th>Time</th><th>Action</th></tr>
+              </thead>
+              <tbody id="dashBatchesBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- SCREEN 2: UPLOAD DOCUMENTS -->
+      <section id="screen-upload" class="screen">
+        <div class="card">
+          <div class="toolbar-row">
+            <div class="field" style="max-width:280px;">
+              <label for="batchNameInput">Batch Name</label>
+              <input id="batchNameInput" type="text" placeholder="e.g. BATCH-2026-001" />
+            </div>
+            <label class="check-inline">
+              <input id="chkSplitPdf" type="checkbox" checked />
+              Split PDF pages
+            </label>
+            <div class="btn-group">
+              <label class="btn btn-secondary">
+                Browse Files
+                <input id="filesInput" type="file" accept="image/*,.pdf" multiple hidden />
+              </label>
+              <label class="btn btn-secondary">
+                Browse Folder
+                <input id="folderInput" type="file" webkitdirectory directory multiple hidden />
+              </label>
+              <button id="btnClearFiles" class="btn btn-secondary hidden">Clear</button>
+              <button id="btnStartBatch" class="btn btn-primary" disabled>Start Extraction</button>
+            </div>
+          </div>
+
+          <div id="uploadStatus" class="alert alert-info hidden"></div>
+
+          <div id="batchBar" class="batch-bar hidden">
+            <div class="batch-stats">
+              <span>Progress: <strong id="bProgress">0 / 0</strong> (<span id="bImages">0</span> pages)</span>
+              <span>Avg / Doc: <strong id="bAvgTime">-</strong></span>
+              <span>Elapsed: <strong id="bTotalTime">0.0s</strong></span>
+              <span>Errors: <strong id="bErrors">0</strong></span>
+            </div>
+            <div class="btn-group">
+              <button id="btnAutoGroupBatch" class="btn btn-secondary btn-sm hidden">Run Auto-Grouping</button>
+              <button id="btnGoToReview" class="btn btn-primary btn-sm hidden">Open in Extraction &amp; Review &rarr;</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card">
+            <div class="card-header">
+              <h2>Document Dropzone &amp; Preview</h2>
+              <div id="pageNav" class="btn-group hidden">
+                <button id="btnPrevPage" class="btn btn-secondary btn-sm">&larr;</button>
+                <span id="pageLabel" class="muted">Page 1 / 1</span>
+                <button id="btnNextPage" class="btn btn-secondary btn-sm">&rarr;</button>
+              </div>
+            </div>
+            <div id="dropZone" class="drop-zone">
+              <img id="filePreview" class="voucher-img hidden" alt="Preview" />
+              <div id="dropPlaceholder" class="drop-placeholder">
+                <p><strong>Drag &amp; drop PDF, JPG, PNG, or WEBP files here</strong></p>
+                <p class="muted">Duplicates are flagged automatically; multi-page PDFs can be split or grouped.</p>
+              </div>
+            </div>
+            <p id="selectedMeta" class="hint">No file selected.</p>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Uploaded Queue (<span id="fileCount">0</span>)</h2>
+              <div id="groupingBar" class="btn-group hidden">
+                <button id="btnMergeSelected" class="btn btn-secondary btn-sm" disabled>Merge Selected</button>
+                <button id="btnSplitVoucher" class="btn btn-secondary btn-sm" disabled>Split After Page</button>
+              </div>
+            </div>
+            <div id="voucherList" class="voucher-list">
+              <p class="muted">No files uploaded yet.</p>
+            </div>
+            <div id="groupingMsg" class="alert hidden mt-12"></div>
+            <div id="splitConfirmPanel" class="group-panel hidden">
+              <div class="group-panel-head">
+                <span>Split Voucher Group</span>
+                <button id="btnCancelSplit" type="button" class="btn btn-secondary btn-sm">Cancel</button>
+              </div>
+              <div class="field">
+                <label for="splitAfterSelect">Split position</label>
+                <select id="splitAfterSelect"></select>
+              </div>
+              <div class="split-preview-grid">
+                <div class="split-preview-box">
+                  <strong>Group 1</strong>
+                  <div id="splitPreviewLeft" class="muted" style="margin-top:4px;"></div>
+                </div>
+                <div class="split-preview-box">
+                  <strong>Group 2</strong>
+                  <div id="splitPreviewRight" class="muted" style="margin-top:4px;"></div>
+                </div>
+              </div>
+              <div class="btn-group">
+                <button id="btnConfirmSplit" type="button" class="btn btn-primary btn-sm">Confirm Split</button>
+              </div>
+            </div>
+            <div id="groupPageControls" class="group-panel hidden">
+              <div class="group-panel-head">
+                <span id="groupPageCtrlTitle">Selected Group Pages</span>
+                <span class="muted" style="font-weight:400;font-size:11.5px;">Reorder or move pages</span>
+              </div>
+              <div id="groupPagesList" class="stack-sm"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SCREEN 3: EXTRACTION & REVIEW (SPLIT-SCREEN PRESERVED) -->
+      <section id="screen-review" class="screen">
+        <div class="review-toolbar card">
+          <div class="btn-group">
+            <select id="revBatchSelect" aria-label="Select Batch" style="min-width:190px;"></select>
+            <button id="btnPrevDoc" class="btn btn-secondary btn-sm" disabled>&larr;</button>
+            <select id="docSelect" aria-label="Select Document" style="min-width:220px;max-width:320px;"></select>
+            <button id="btnNextDoc" class="btn btn-secondary btn-sm" disabled>&rarr;</button>
+          </div>
+          <div class="filter-tabs">
+            <button class="filter-tab active" data-filter="all">All (<span id="cntAll">0</span>)</button>
+            <button class="filter-tab" data-filter="review_required">Needs Review (<span id="cntNeeds">0</span>)</button>
+            <button class="filter-tab" data-filter="reviewed">Reviewed (<span id="cntReviewed">0</span>)</button>
+          </div>
+          <div class="btn-group">
+            <button id="btnAddField" class="btn btn-secondary btn-sm" disabled>+ Add Field</button>
+            <a id="btnExportDocXlsx" class="btn btn-secondary btn-sm hidden" download>Doc Excel</a>
+            <a id="btnExportDocCsv" class="btn btn-secondary btn-sm hidden" download>Doc CSV</a>
+            <a id="btnExportDocJson" class="btn btn-secondary btn-sm hidden" download>Doc JSON</a>
+          </div>
+        </div>
+
+        <div class="review-split">
+          <!-- LEFT: ORIGINAL PDF/IMAGE VIEWER -->
+          <div class="viewer-pane card">
+            <div class="viewer-header">
+              <div>
+                <strong id="viewerTitle">No document selected</strong>
+                <span id="viewerSub" class="muted" style="margin-left:8px;font-size:12px;"></span>
+              </div>
+              <div class="btn-group">
+                <button id="btnZoomOut" class="btn btn-secondary btn-sm">&minus;</button>
+                <span id="zoomLabel" class="muted">Fit</span>
+                <button id="btnZoomIn" class="btn btn-secondary btn-sm">+</button>
+                <button id="btnZoomReset" class="btn btn-secondary btn-sm">Fit</button>
+                <button id="btnDocPrevPage" class="btn btn-secondary btn-sm" disabled>&larr;</button>
+                <span id="docPageLabel" class="muted">Page 1 / 1</span>
+                <button id="btnDocNextPage" class="btn btn-secondary btn-sm" disabled>&rarr;</button>
+              </div>
+            </div>
+            <div class="viewer-canvas">
+              <img id="docImage" class="hidden" alt="Document page" />
+              <p id="viewerEmpty" class="muted">Select a batch and document to inspect.</p>
+            </div>
+          </div>
+
+          <!-- RIGHT: EXTRACTED DATA & EDITING -->
+          <div class="editor-pane card">
+            <div class="viewer-header" style="flex-wrap:wrap;gap:8px;">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <strong>Extracted Keys &amp; Values</strong>
+                <span id="docTitleBadge" class="badge badge-info hidden">-</span>
+                <span id="docStatusBadge" class="badge badge-muted">-</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <button id="btnCopyJson" class="btn btn-secondary btn-sm" disabled>Copy JSON</button>
+                <div class="view-tabs">
+                  <button class="view-tab active" data-view="fields">Fields &amp; Tables</button>
+                  <button class="view-tab" data-view="table">Tables Only</button>
+                  <button class="view-tab" data-view="raw">View Raw JSON</button>
+                </div>
+              </div>
+            </div>
+            <div id="docMetaStrip" class="muted" style="padding:6px 14px;border-bottom:1px solid var(--border);font-size:12px;background:#f8fafc;">No document loaded.</div>
+
+            <div id="extractedContainer" class="editor-scroll">
+              <p class="muted">Select a document to review extracted fields.</p>
+            </div>
+
+            <div id="revFeedback" class="alert hidden" style="margin-top:8px;"></div>
+
+            <div class="editor-footer">
+              <input id="fReviewNote" type="text" placeholder="Optional review note..." style="max-width:260px;" />
+              <div class="btn-group">
+                <button id="btnSaveCorrections" class="btn btn-secondary" disabled>Save Changes</button>
+                <button id="btnMarkReviewed" class="btn btn-success" disabled>Mark Reviewed &#10003;</button>
+                <button id="btnSendToAccounting" class="btn btn-primary" disabled>Accounting &rarr;</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SCREEN 4: ACCOUNTING PREPARATION -->
+      <section id="screen-accounting" class="screen">
+        <div class="card">
+          <div class="toolbar-row">
+            <div class="btn-group" style="flex:1;">
+              <select id="accTxSelect" style="min-width:280px;"></select>
+              <button id="btnAccPrepare" class="btn btn-primary">Prepare / Map Ledgers</button>
+            </div>
+            <span id="accCompanyBadge" class="badge badge-info">Tally Master: Not Synced</span>
+          </div>
+        </div>
+
+        <div id="accBody" class="two-col-grid">
+          <div class="card">
+            <h2>Transaction Details</h2>
+            <div class="form-grid">
+              <div class="field"><label>Transaction ID</label><input id="accTxId" type="text" readonly /></div>
+              <div class="field"><label>Voucher Type</label>
+                <select id="accVoucherType">
+                  <option value="Purchase">Purchase</option>
+                  <option value="Sales">Sales</option>
+                  <option value="Payment">Payment</option>
+                  <option value="Receipt">Receipt</option>
+                  <option value="Contra">Contra</option>
+                  <option value="Journal">Journal</option>
+                  <option value="Debit Note">Debit Note</option>
+                  <option value="Credit Note">Credit Note</option>
+                  <option value="Unknown">Unknown (Select Type)</option>
+                </select>
+              </div>
+              <div class="field"><label>Voucher Date (YYYYMMDD)</label><input id="accDate" type="text" placeholder="20260402" /></div>
+              <div class="field"><label>Party Ledger</label><input id="accParty" type="text" list="tallyLedgerOptions" /></div>
+              <div class="field"><label>Counter / Settlement Ledger</label><select id="accCounterSelect"><option value="">Auto-detect compatible ledger</option></select></div>
+              <div class="field"><label>Invoice / Reference No</label><input id="accRef" type="text" /></div>
+              <div class="field"><label>Narration</label><input id="accNarration" type="text" /></div>
+            </div>
+            <datalist id="tallyLedgerOptions"></datalist>
+            <div id="accWarnings" class="stack-sm mt-12"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Proposed Debit &amp; Credit Entries</h2>
+              <span id="accBalanceBadge" class="badge badge-muted">-</span>
+            </div>
+            <table class="data-table">
+              <thead>
+                <tr><th>Ledger</th><th>Group</th><th>Debit (&#8377;)</th><th>Credit (&#8377;)</th><th>Mapping Status</th></tr>
+              </thead>
+              <tbody id="accLedgerBody">
+                <tr><td colspan="5" class="muted">Select a transaction and click Prepare / Map Ledgers.</td></tr>
+              </tbody>
+            </table>
+            <div class="toolbar-row mt-12">
+              <span id="accTotalsLabel" class="muted">Dr: 0.00 | Cr: 0.00</span>
+              <button id="btnAccConfirm" class="btn btn-success" disabled>Confirm Ready for Tally</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SCREEN 5: TALLY IMPORT -->
+      <section id="screen-tally" class="screen">
+        <div class="card">
+          <div class="card-header">
+            <h2>Ready-to-Import Vouchers</h2>
+            <div class="btn-group">
+              <button id="btnTallyRefresh" class="btn btn-secondary btn-sm">Refresh</button>
+              <button id="btnTallyVerify" class="btn btn-secondary btn-sm">Verify in Tally</button>
+              <button id="btnTallyImportSelected" class="btn btn-primary btn-sm">Import Selected</button>
+              <button id="btnTallyImportAll" class="btn btn-success btn-sm">Import All Eligible</button>
+            </div>
+          </div>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:32px;"><input id="chkTallyAll" type="checkbox" /></th>
+                <th>Transaction</th>
+                <th>Type</th>
+                <th>Date</th>
+                <th>Party</th>
+                <th>Amount (&#8377;)</th>
+                <th>Import Status</th>
+                <th>Tally Vch No</th>
+                <th>Details</th>
+              </tr>
+            </thead>
+            <tbody id="tallyQueueBody">
+              <tr><td colspan="9" class="muted">No vouchers confirmed in Accounting Preparation yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- SCREEN 6: SETTINGS -->
+      <section id="screen-settings" class="screen">
+        <div class="two-col-grid">
+          <div class="card">
+            <h2>A. Tally Connection</h2>
+            <div class="form-grid">
+              <div class="field"><label>Host</label><input id="setTallyHost" type="text" value="localhost" /></div>
+              <div class="field"><label>Port</label><input id="setTallyPort" type="number" value="9000" /></div>
+              <div class="field"><label>Current Company</label><input id="setTallyCompany" type="text" placeholder="Auto-discover or specify" /></div>
+              <div class="field"><label>Mode</label><input id="setTallyMode" type="text" value="Educational / Local" /></div>
+            </div>
+            <div class="btn-group mt-12">
+              <button id="btnSaveTallySettings" class="btn btn-primary btn-sm">Save Connection</button>
+              <button id="btnTestTallyConn" class="btn btn-secondary btn-sm">Test Connection</button>
+            </div>
+            <p id="setTallyConnMsg" class="hint mt-12"></p>
+          </div>
+
+          <div class="card">
+            <h2>B. Company &amp; Master Synchronization</h2>
+            <div class="field">
+              <label>Discovered Companies</label>
+              <select id="setDiscoveredCompanies"></select>
+            </div>
+            <div class="btn-group mt-12">
+              <button id="btnDiscoverCompanies" class="btn btn-secondary btn-sm">Discover Companies</button>
+              <button id="btnSyncMasters" class="btn btn-primary btn-sm">Synchronize Tally Masters</button>
+            </div>
+            <div id="setSyncSummary" class="hint mt-12">No master snapshot synced yet.</div>
+          </div>
+
+          <div class="card">
+            <h2>C. AI &amp; OCR Configuration (.env)</h2>
+            <div class="stack-sm">
+              <div><strong>Primary Provider / Model:</strong> <span id="setOcrPrimary">-</span></div>
+              <div><strong>Fallback Provider / Model:</strong> <span id="setOcrFallback">-</span></div>
+              <div><strong>API Key Configured:</strong> <span id="setOcrKey">-</span></div>
+            </div>
+            <div class="btn-group mt-12">
+              <button id="btnReloadEnv" class="btn btn-secondary btn-sm">Reload .env</button>
+            </div>
+            <p class="hint mt-12">OCR model settings are managed separately in <code>.env</code> and are independent of TallyPrime company selection.</p>
+          </div>
+
+          <div class="card">
+            <h2>D. Application Settings</h2>
+            <div class="form-grid">
+              <div class="field"><label>Batch Concurrency</label><input id="setBatchConcurrency" type="number" min="1" max="10" value="1" /></div>
+              <div class="field"><label>Max Upload (MB)</label><input id="setMaxUploadMb" type="number" min="1" max="100" value="25" /></div>
+              <div class="field" style="grid-column:1 / -1;"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input id="setRequireReview" type="checkbox" checked /> Require OCR Review before Accounting Preparation</label></div>
+            </div>
+            <div class="btn-group mt-12">
+              <button id="btnSaveAppSettings" class="btn btn-primary btn-sm">Save App Settings</button>
+            </div>
+            <p id="setAppMsg" class="hint mt-12"></p>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=20261216"></script>
+</body>
+</html>
