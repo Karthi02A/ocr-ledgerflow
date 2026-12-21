@@ -217,7 +217,7 @@ class TestAccountingInterpretationAndValidation(unittest.TestCase):
 
 class TestFallbackEscalationAndBatchCompatibility(unittest.IsolatedAsyncioTestCase):
     async def test_primary_to_fallback_escalation_on_empty_extraction_preserves_both(self):
-        sample = Path("sample_vouchers/Voucher Pdf - 1 - 10 vouchers and invoice _page-0004.jpg")
+        sample = Path("tests/fixtures/synthetic_invoice.jpg")
         pages = file_to_page_jpegs(sample.read_bytes(), sample.name, max_dim=800)
 
         primary_empty_parsed = {
@@ -285,7 +285,7 @@ class TestFallbackEscalationAndBatchCompatibility(unittest.IsolatedAsyncioTestCa
             audit_path = root / "grouping_audit.jsonl"
             for d in (uploads_dir / "f_demo0001", batches_dir, groups_dir):
                 d.mkdir(parents=True, exist_ok=True)
-            inv_bytes = Path("sample_vouchers/Voucher Pdf - 1 - 10 vouchers and invoice _page-0004.jpg").read_bytes()
+            inv_bytes = Path("tests/fixtures/synthetic_invoice.jpg").read_bytes()
             (uploads_dir / "f_demo0001" / "page_0.jpg").write_bytes(inv_bytes)
 
             demo_cfg = {
@@ -325,6 +325,133 @@ class TestFallbackEscalationAndBatchCompatibility(unittest.IsolatedAsyncioTestCa
                 self.assertEqual(res["status"] if "status" in res else bq_mod.get_batch(batch["batch_id"])["items"][0]["status"], "review_required")
                 bq_mod._BATCHES.clear()
                 bq_mod._TASKS.clear()
+
+    def test_packed_multiline_item_gst_and_round_off_and_delivery_note(self):
+        from engine.accounting import interpret_and_validate_accounting
+        doc = {
+            "document_type": "Tax Invoice",
+            "fields": [
+                {"original_label": "Supplier Name", "generated_key": "supplier_name", "raw_value": "Alpha Textiles"},
+                {"original_label": "Invoice No", "generated_key": "invoice_no", "raw_value": "142"},
+                {"original_label": "Delivery Note", "generated_key": "delivery_note", "raw_value": "503"},
+            ],
+            "tables": [
+                {
+                    "headers": ["Sl No", "Description of Goods", "HSN/SAC", "Pcs", "Mtrs", "Rate (Incl.)", "Rate", "Per", "Amount"],
+                    "rows": [
+                        [
+                            "1",
+                            "COTTON FABRIC\nOutput CGST @ 2.5%\nOutput SGST @ 2.5%\nRound Off Adj",
+                            "540710",
+                            "11",
+                            "1,040.60 MTR",
+                            "91.35",
+                            "87.00\n2.50 %\n2.50 %",
+                            "MTR",
+                            "90,532.20\n2,263.31\n2,263.31\n0.18",
+                        ],
+                        ["", "Total", "", "11", "1,040.60 MTR", "", "", "", "95,059.00"],
+                    ],
+                }
+            ],
+        }
+        res = interpret_and_validate_accounting(doc)
+        self.assertEqual(res["subtotal_taxable"], "90532.20")
+        self.assertEqual(res["total_tax"], "4526.62")
+        self.assertEqual(res["round_off"], "0.18")
+        self.assertEqual(res["total_amount"], "95059.00")
+        self.assertEqual(res["additional_charges"], [])
+        self.assertEqual(res["reconciliation"]["status"], "matched")
+
+    def test_negative_round_off_less_label(self):
+        from engine.accounting import interpret_and_validate_accounting
+        doc = {
+            "document_type": "Tax Invoice",
+            "fields": [
+                {"original_label": "Supplier Name", "generated_key": "supplier_name", "raw_value": "Beta Electricals"},
+                {"original_label": "Sub-Total", "generated_key": "sub_total", "raw_value": "10,945.00"},
+                {"original_label": "Add : CGST @ 9.00 %", "generated_key": "add_cgst_9_00", "raw_value": "985.05"},
+                {"original_label": "Add : SGST @ 9.00 %", "generated_key": "add_sgst_9_00", "raw_value": "985.05"},
+                {"original_label": "Less: Rounded Off (-)", "generated_key": "less_rounded_off", "raw_value": "0.10"},
+                {"original_label": "GRAND TOTAL", "generated_key": "grand_total", "raw_value": "12,915.00"},
+            ],
+            "tables": [],
+        }
+        res = interpret_and_validate_accounting(doc)
+        self.assertEqual(res["round_off"], "-0.10")
+        self.assertEqual(res["reconciliation"]["status"], "matched")
+
+    def test_headerless_tax_table_summary_row_not_double_counted(self):
+        from engine.accounting import interpret_and_validate_accounting
+        doc = {
+            "document_type": "Tax Invoice",
+            "fields": [
+                {"original_label": "Supplier Name", "generated_key": "supplier_name", "raw_value": "Gamma Pneumatics"},
+                {"original_label": "Sub-Total", "generated_key": "sub_total", "raw_value": "13,872.00"},
+                {"original_label": "Grand Total", "generated_key": "grand_total", "raw_value": "16,369.00"},
+                {"original_label": "Round Off", "generated_key": "round_off", "raw_value": "0.04"},
+            ],
+            "tables": [
+                {"headers": None, "rows": [["1", "Part A", "8414", "", "1", "nos", "13,872.00", "13,872.00"]]},
+                {
+                    "headers": None,
+                    "rows": [
+                        ["13,872.00", "9%", "1,248.48", "9%", "1,248.48", "2,496.96"],
+                        ["13,872.00", "", "1,248.48", "", "1,248.48", "2,496.96"],
+                    ],
+                },
+            ],
+        }
+        res = interpret_and_validate_accounting(doc)
+        self.assertEqual(res["subtotal_taxable"], "13872.00")
+        self.assertEqual(res["total_tax"], "2496.96")
+        self.assertEqual(res["reconciliation"]["status"], "matched")
+
+    def test_rupees_prefix_invoice_amount_and_words_total_fallback(self):
+        from engine.accounting import interpret_and_validate_accounting
+        # 1) "Rupees 4,720.00" in table Total row
+        doc_rupees = {
+            "document_type": "Tax Invoice",
+            "fields": [{"original_label": "Supplier Name", "generated_key": "supplier_name", "raw_value": "Unicom"}],
+            "tables": [{
+                "headers": ["Sl No", "Description", "Amount"],
+                "rows": [["1", "AMC", "4,000.00"], ["", "CGST @ 9%", "360.00"], ["", "SGST @ 9%", "360.00"], ["", "Total", "Rupees 4,720.00"]],
+            }],
+        }
+        r1 = interpret_and_validate_accounting(doc_rupees)
+        self.assertEqual(r1["total_amount"], "4720.00")
+        self.assertEqual(r1["reconciliation"]["status"], "matched")
+
+        # 2) "Invoice Amount" field key
+        doc_inv_amt = {
+            "document_type": "Tax Invoice",
+            "fields": [
+                {"original_label": "Supplier Name", "generated_key": "supplier_name", "raw_value": "Murugan"},
+                {"original_label": "Sub Total", "generated_key": "sub_total", "raw_value": "4300.00"},
+                {"original_label": "CGST @ 9 %", "generated_key": "cgst_9", "raw_value": "387.00"},
+                {"original_label": "SGST @ 9 %", "generated_key": "sgst_9", "raw_value": "387.00"},
+                {"original_label": "Invoice Amount", "generated_key": "invoice_amount", "raw_value": "5074.00"},
+            ],
+            "tables": [],
+        }
+        r2 = interpret_and_validate_accounting(doc_inv_amt)
+        self.assertEqual(r2["total_amount"], "5074.00")
+        self.assertEqual(r2["reconciliation"]["status"], "matched")
+
+        # 3) Amount Chargeable (in words) fallback when numeric total is missing from OCR
+        doc_words = {
+            "document_type": "Tax Invoice",
+            "fields": [
+                {"original_label": "Supplier Name", "generated_key": "supplier_name", "raw_value": "Alcheme"},
+                {"original_label": "CGST 9 %", "generated_key": "cgst_9", "raw_value": "1,170.00"},
+                {"original_label": "SGST 9 %", "generated_key": "sgst_9", "raw_value": "1,170.00"},
+                {"original_label": "Amount Chargeable (in words)", "generated_key": "amount_chargeable_in_words", "raw_value": "Indian Rupees Fifteen Thousand Three Hundred Forty Only"},
+            ],
+            "tables": [{"headers": ["Sl", "Description", "Amount"], "rows": [["1", "Glue", "13,000.00"]]}],
+        }
+        r3 = interpret_and_validate_accounting(doc_words)
+        self.assertEqual(r3["total_amount"], "15340.00")
+        self.assertEqual(r3["reconciliation"]["status"], "matched")
 
 
 if __name__ == "__main__":

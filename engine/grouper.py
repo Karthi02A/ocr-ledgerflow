@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import shutil
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -15,6 +16,7 @@ from PIL import Image
 
 DATA_DIR = Path("data")
 UPLOAD_DIR = DATA_DIR / "uploads"
+BATCHES_DIR = DATA_DIR / "batches"
 VOUCHER_GROUPS_DIR = DATA_DIR / "voucher_groups"
 UPLOAD_INDEX_FILE = DATA_DIR / "upload_index.json"
 GROUPING_AUDIT_FILE = DATA_DIR / "grouping_audit.jsonl"
@@ -144,7 +146,8 @@ def register_upload_and_check_duplicates(
     with _GROUP_LOCK:
         entries: list[dict[str, Any]] = []
         if index_path.exists():
-            entries = json.loads(index_path.read_text(encoding="utf-8"))
+            loaded = json.loads(index_path.read_text(encoding="utf-8-sig"))
+            entries = loaded if isinstance(loaded, list) else []
 
         matching_files = [e for e in entries if e.get("file_sha256") == file_sha]
         # Prefer showing same-upload match if present in current staging queue
@@ -209,7 +212,8 @@ def commit_staged_uploads(file_ids: list[str], *, index_path: Path = UPLOAD_INDE
     id_set = {str(fid) for fid in file_ids if fid}
     updated = 0
     with _GROUP_LOCK:
-        entries = json.loads(index_path.read_text(encoding="utf-8"))
+        loaded = json.loads(index_path.read_text(encoding="utf-8-sig"))
+        entries = loaded if isinstance(loaded, list) else []
         for e in entries:
             if e.get("file_id") in id_set and e.get("status") != "committed":
                 e["status"] = "committed"
@@ -219,25 +223,95 @@ def commit_staged_uploads(file_ids: list[str], *, index_path: Path = UPLOAD_INDE
     return updated
 
 
-def clear_staged_uploads(file_ids: Optional[list[str]] = None, *, index_path: Path = UPLOAD_INDEX_FILE) -> int:
-    """Remove uncommitted `staged` entries when uploads are cleared before extraction."""
-    if not index_path.exists():
-        return 0
+def clear_staged_uploads(
+    file_ids: Optional[list[str]] = None,
+    *,
+    index_path: Optional[Path] = None,
+    groups_dir: Optional[Path] = None,
+    upload_dir: Optional[Path] = None,
+    batches_dir: Optional[Path] = None,
+) -> int:
+    """Remove uncommitted `staged` entries, orphaned `uploaded` voucher groups, and unreferenced upload folders."""
+    idx_path = index_path or UPLOAD_INDEX_FILE
+    g_dir = groups_dir or VOUCHER_GROUPS_DIR
+    u_dir = upload_dir or UPLOAD_DIR
+    b_dir = batches_dir or BATCHES_DIR
     id_set = {str(fid) for fid in file_ids if fid} if file_ids else None
+    removed = 0
+    removed_groups = 0
+
     with _GROUP_LOCK:
-        entries = json.loads(index_path.read_text(encoding="utf-8"))
-        kept: list[dict[str, Any]] = []
-        removed = 0
-        for e in entries:
-            is_staged = e.get("status") == "staged"
-            matches = True if id_set is None else (e.get("file_id") in id_set)
-            if is_staged and matches:
-                removed += 1
-            else:
-                kept.append(e)
-        if removed:
-            _atomic_write_json(index_path, kept)
-    return removed
+        if idx_path.exists():
+            loaded = json.loads(idx_path.read_text(encoding="utf-8-sig"))
+            entries = loaded if isinstance(loaded, list) else []
+            kept: list[dict[str, Any]] = []
+            for e in entries:
+                is_staged = e.get("status") == "staged"
+                matches = True if id_set is None else (e.get("file_id") in id_set)
+                if is_staged and matches:
+                    removed += 1
+                else:
+                    kept.append(e)
+            if removed:
+                _atomic_write_json(idx_path, kept)
+
+        protected_fids: set[str] = set()
+        protected_vids: set[str] = set()
+        if b_dir.exists():
+            for mp in b_dir.glob("b_*/manifest.json"):
+                try:
+                    m = json.loads(mp.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                for it in m.get("items") or []:
+                    if it.get("file_id"):
+                        protected_fids.add(str(it["file_id"]))
+                    if it.get("voucher_id"):
+                        protected_vids.add(str(it["voucher_id"]))
+                    for sv in (it.get("merged_from") or []) + (it.get("split_from") or []):
+                        if sv:
+                            protected_vids.add(str(sv))
+                    for p in it.get("pages") or []:
+                        if isinstance(p, dict) and p.get("file_id"):
+                            protected_fids.add(str(p["file_id"]))
+
+        candidate_fids: set[str] = set()
+        remaining_group_fids: set[str] = set()
+        if g_dir.exists():
+            for gp in g_dir.glob("v_*.json"):
+                try:
+                    g = json.loads(gp.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                vid = str(g.get("voucher_id") or gp.stem)
+                page_fids = {str(p.get("file_id")) for p in (g.get("pages") or []) if isinstance(p, dict) and p.get("file_id")}
+                is_uploaded = str(g.get("status") or "").lower() == "uploaded"
+                is_protected = vid in protected_vids or bool(page_fids & protected_fids)
+                matches = True if id_set is None else bool(page_fids & id_set)
+                if is_uploaded and not is_protected and matches:
+                    try:
+                        gp.unlink()
+                        removed_groups += 1
+                        candidate_fids.update(page_fids)
+                    except FileNotFoundError:
+                        pass
+                else:
+                    remaining_group_fids.update(page_fids)
+
+        if id_set is not None:
+            candidate_fids.update(id_set)
+        for fid in candidate_fids:
+            if fid in protected_fids or fid in remaining_group_fids:
+                continue
+            try:
+                safe_fid = validate_safe_id(fid, "file_id")
+            except ValueError:
+                continue
+            folder = (u_dir / safe_fid).resolve()
+            if folder.is_relative_to(u_dir.resolve()) and folder.exists():
+                shutil.rmtree(folder, ignore_errors=True)
+
+    return removed if removed > 0 else removed_groups
 
 
 def _normalize_page_ref(ref: dict[str, Any], upload_dir: Path) -> dict[str, Any]:
@@ -580,7 +654,7 @@ def reorder_voucher_pages(
         updated = dict(grp)
         updated["pages"] = reordered
         updated["page_count"] = len(reordered)
-        updated["status"] = "uploaded"
+        updated["status"] = grp.get("status") or "uploaded"
         updated["updated_at"] = datetime.now(timezone.utc).isoformat()
 
         _commit_group_updates_atomic(groups_dir, {voucher_id: updated}, all_groups)
@@ -650,13 +724,17 @@ def move_page(
         updated_src = dict(src)
         updated_src["pages"] = new_src_pages
         updated_src["page_count"] = len(new_src_pages)
-        updated_src["status"] = "archived" if not new_src_pages else "uploaded"
+        if not new_src_pages:
+            updated_src["status"] = "archived"
+            updated_src["moved_into"] = target_voucher_id
+        else:
+            updated_src["status"] = src.get("status") or "uploaded"
         updated_src["updated_at"] = now_iso
 
         updated_dst = dict(dst)
         updated_dst["pages"] = new_dst_pages
         updated_dst["page_count"] = len(new_dst_pages)
-        updated_dst["status"] = "uploaded"
+        updated_dst["status"] = dst.get("status") or "uploaded"
         updated_dst["updated_at"] = now_iso
 
         _commit_group_updates_atomic(
@@ -683,6 +761,7 @@ def update_voucher_status(
     *,
     actor: str = "system",
     reason: str = "",
+    allow_archived_transition: bool = False,
     groups_dir: Path = VOUCHER_GROUPS_DIR,
     audit_path: Path = GROUPING_AUDIT_FILE,
 ) -> Optional[dict[str, Any]]:
@@ -699,6 +778,16 @@ def update_voucher_status(
         old_status = grp.get("status")
         if old_status == new_status:
             return grp
+        is_archived_source = (
+            old_status == "archived"
+            or bool(grp.get("merged_into"))
+            or bool(grp.get("split_into"))
+        )
+        if is_archived_source and not allow_archived_transition:
+            raise ValueError(
+                f"Cannot reactivate or change status of archived voucher '{voucher_id}' "
+                f"(current status={old_status!r}, requested={new_status!r})."
+            )
 
         updated = dict(grp)
         updated["status"] = new_status

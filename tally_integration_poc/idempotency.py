@@ -430,10 +430,11 @@ def submit_voucher_idempotent(
             _write_store(store_path, store)
             return {"voucher_uid": voucher_uid, "action": "CREATED", "state": STATE_COMMITTED, "record": record}
 
+        action_name = "PARTIAL_SUCCESS" if parsed["created"] >= 1 and parsed["errors"] > 0 else "IMPORT_ERROR"
         record = {"voucher_uid": voucher_uid, "state": STATE_FAILED, "import_summary": parsed, "updated_at": time.time()}
         store["vouchers"][voucher_uid] = record
         _write_store(store_path, store)
-        return {"voucher_uid": voucher_uid, "action": "IMPORT_ERROR", "state": STATE_FAILED, "record": record}
+        return {"voucher_uid": voucher_uid, "action": action_name, "state": STATE_FAILED, "record": record}
 
 
 def recover_uncertain(

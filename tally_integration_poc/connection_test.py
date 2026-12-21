@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import os
 import sys
 import httpx
 
-TALLY_URL = "http://localhost:9000"
+TALLY_URL = (os.getenv("TALLY_URL") or "http://localhost:9100").strip() or "http://localhost:9100"
 TIMEOUT_SECONDS = 15.0
 
 # Read-only documented TallyPrime XML Export request for active/loaded companies
@@ -42,7 +43,7 @@ def main() -> int:
     except httpx.ConnectError as exc:
         print(f"CONNECTION ERROR: Could not connect to TallyPrime at {TALLY_URL}.")
         print(f"Details: {exc}")
-        print("Check that TallyPrime 7.1 is open with Client/Server = Server on port 9000.")
+        print(f"Check that TallyPrime 7.1 is open with Client/Server = Server/Both at {TALLY_URL}.")
         return 1
     except httpx.TimeoutException as exc:
         print(f"TIMEOUT ERROR: TallyPrime did not respond within {TIMEOUT_SECONDS}s.")

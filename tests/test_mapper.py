@@ -80,8 +80,8 @@ def test_semantic_anomaly_flags_bleed_for_review():
 
 def test_preprocess_and_layout_on_sample_invoice():
     sample_files = [
-        Path("sample_vouchers/Voucher Pdf - 1 - 10 vouchers and invoice _page-0004.jpg"),
-        Path("sample_vouchers/Voucher Pdf - 1 - 10 vouchers and invoice _page-0003.jpg"),
+        Path("tests/fixtures/synthetic_invoice.jpg"),
+        Path("tests/fixtures/synthetic_checklist.jpg"),
     ]
     for img_path in sample_files:
         assert img_path.exists(), f"Missing sample voucher image: {img_path}"

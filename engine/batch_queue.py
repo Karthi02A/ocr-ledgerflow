@@ -6,6 +6,7 @@ import csv
 import io
 import json
 import os
+import shutil
 import threading
 import time
 import uuid
@@ -18,21 +19,27 @@ from engine.grouper import (
     GROUPING_AUDIT_FILE,
     UPLOAD_INDEX_FILE,
     VOUCHER_GROUPS_DIR,
+    _append_audit_event,
     _safe_child_path,
     commit_staged_uploads,
     get_voucher_audit_events,
+    get_voucher_group,
     update_voucher_status,
     validate_safe_id,
 )
 from engine.normalizer import normalize_field_value, to_snake_case
 from engine.transaction_grouping import (
     PRIMARY_ACCOUNTING_ROLES,
+    analyze_and_group_vouchers,
     classify_page_role,
     consolidate_transaction_pages,
 )
 
 BATCHES_DIR = Path("data") / "batches"
 UPLOAD_DIR = Path("data") / "uploads"
+ACCOUNTING_DRAFTS_DIR = Path("data") / "accounting_drafts"
+ACCOUNTING_PREP_DIR = Path("data") / "accounting_prep"
+IDEMPOTENCY_STORE_FILE = Path("tally_integration_poc") / "output" / "idempotency_store.json"
 CORRECTION_AUDIT_FILE = Path("data") / "correction_audit.jsonl"
 BATCHES_DIR.mkdir(parents=True, exist_ok=True)
 _REVIEW_LOCK = threading.RLock()
@@ -67,7 +74,101 @@ def _atomic_write_json(path: Path, data: Any) -> None:
 
 
 def _save_manifest(batch: dict[str, Any]) -> None:
-    _atomic_write_json(_manifest_path(batch["batch_id"]), _public_batch_view(batch))
+    with _REVIEW_LOCK:
+        _atomic_write_json(_manifest_path(batch["batch_id"]), _public_batch_view(batch))
+
+
+def finalize_stale_running_batch(
+    batch_id: str,
+    *,
+    batches_dir: Optional[Path] = None,
+    groups_dir: Optional[Path] = None,
+    upload_dir: Optional[Path] = None,
+    audit_path: Optional[Path] = None,
+    run_auto_group: bool = True,
+) -> Optional[dict[str, Any]]:
+    """Finalize a batch stuck in 'running' when no worker task is active and all items are terminal."""
+    validate_safe_id(batch_id, "batch_id")
+    b_dir = batches_dir or BATCHES_DIR
+    g_dir = groups_dir or VOUCHER_GROUPS_DIR
+    u_dir = upload_dir or UPLOAD_DIR
+    a_path = audit_path or GROUPING_AUDIT_FILE
+    task = _TASKS.get(batch_id)
+    if task is not None and not task.done():
+        return None
+
+    mp = _safe_child_path(b_dir, batch_id, "manifest.json")
+    with _REVIEW_LOCK:
+        task = _TASKS.get(batch_id)
+        if task is not None and not task.done():
+            return None
+        if b_dir == BATCHES_DIR and batch_id in _BATCHES:
+            batch = _BATCHES[batch_id]
+        elif mp.exists():
+            try:
+                batch = json.loads(mp.read_text(encoding="utf-8"))
+            except Exception:
+                return None
+        else:
+            return None
+
+        if batch.get("status") != "running" or batch.get("archived"):
+            return None
+
+        active_items = [it for it in (batch.get("items") or []) if not _is_item_obsolete(it)]
+        if not active_items:
+            return None
+
+        in_flight_statuses = ("queued", "processing", None, "")
+        if any(it.get("status") in in_flight_statuses for it in active_items):
+            return None
+
+        counts = _recompute_batch_counts(batch)
+        batch["status"] = "interrupted" if counts["interrupted"] > 0 else "completed"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if batch["status"] == "completed" and not batch.get("finished_at"):
+            batch["finished_at"] = now_iso
+        history = batch.setdefault("recovery_history", [])
+        history.append(
+            {
+                "action": "stale_batch_finalized",
+                "timestamp": now_iso,
+                "previous_status": "running",
+                "new_status": batch["status"],
+                **counts,
+            }
+        )
+        _atomic_write_json(mp, _public_batch_view(batch))
+        if b_dir == BATCHES_DIR:
+            _BATCHES[batch_id] = batch
+
+    if (
+        run_auto_group
+        and batch.get("status") == "completed"
+        and not batch.get("auto_grouped_on_complete")
+        and len(get_active_review_items(batch)) >= 2
+    ):
+        try:
+            auto_group_batch(
+                batch_id,
+                batches_dir=b_dir,
+                groups_dir=g_dir,
+                upload_dir=u_dir,
+                audit_path=a_path,
+            )
+        except Exception as exc:
+            with _REVIEW_LOCK:
+                latest = _BATCHES[batch_id] if (b_dir == BATCHES_DIR and batch_id in _BATCHES) else batch
+                latest["auto_group_error"] = str(exc)
+                _atomic_write_json(mp, _public_batch_view(latest))
+                if b_dir == BATCHES_DIR:
+                    _BATCHES[batch_id] = latest
+        if b_dir == BATCHES_DIR and batch_id in _BATCHES:
+            batch = _BATCHES[batch_id]
+        elif mp.exists():
+            batch = json.loads(mp.read_text(encoding="utf-8"))
+
+    return batch
 
 
 def get_batch(batch_id: str) -> Optional[dict[str, Any]]:
@@ -81,14 +182,21 @@ def get_batch(batch_id: str) -> Optional[dict[str, Any]]:
         batch = json.loads(p.read_text(encoding="utf-8"))
         _BATCHES[batch_id] = batch
 
+    if batch.get("status") == "running" and not batch.get("archived"):
+        finalized = finalize_stale_running_batch(batch_id)
+        if finalized is not None:
+            batch = finalized
+
     # Compute live elapsed time if still running
     if batch["status"] == "running" and batch.get("_t0"):
         batch["total_elapsed_ms"] = round((time.perf_counter() - batch["_t0"]) * 1000, 1)
-    return _public_batch_view(batch)
+    view = _public_batch_view(batch)
+    view["review_items"] = get_active_review_items(view)
+    return view
 
 
 def _public_batch_view(batch: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in batch.items() if not k.startswith("_")}
+    return {k: v for k, v in batch.items() if not k.startswith("_") and k != "review_items"}
 
 
 def get_voucher_result(batch_id: str, file_id: str) -> Optional[dict[str, Any]]:
@@ -131,9 +239,63 @@ def load_batch_item_pages(item: dict[str, Any], upload_dir: Path = UPLOAD_DIR) -
 _COMPLETED_ITEM_STATUSES = {"extracted", "review_required", "reviewed", "approved", "done"}
 
 
+def _is_item_obsolete(item: dict[str, Any]) -> bool:
+    return bool(item.get("consolidated_into") or item.get("split_into") or item.get("status") == "archived")
+
+
+def get_active_review_items(batch: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return active non-consolidated, non-split, non-archived items for review/accounting."""
+    return [copy.deepcopy(it) for it in (batch.get("items") or []) if not _is_item_obsolete(it)]
+
+
+def _safe_sync_voucher_status(
+    voucher_id: Optional[str],
+    new_status: str,
+    *,
+    actor: str = "system",
+    reason: str = "",
+    groups_dir: Path = VOUCHER_GROUPS_DIR,
+    audit_path: Path = GROUPING_AUDIT_FILE,
+) -> Optional[dict[str, Any]]:
+    """Sync VoucherGroup status for background tasks without ever reactivating archived sources."""
+    if not voucher_id:
+        return None
+    grp = get_voucher_group(str(voucher_id), groups_dir=groups_dir)
+    if not grp or grp.get("status") == "archived" or grp.get("merged_into") or grp.get("split_into"):
+        return grp
+    return update_voucher_status(
+        str(voucher_id),
+        new_status,
+        actor=actor,
+        reason=reason,
+        groups_dir=groups_dir,
+        audit_path=audit_path,
+    )
+
+
+def _assert_item_mutable(item: dict[str, Any], *, groups_dir: Path = VOUCHER_GROUPS_DIR) -> None:
+    """Prevent corrections/review changes on obsolete consolidated, split, or archived source vouchers."""
+    fid = item.get("file_id") or item.get("voucher_id") or ""
+    if item.get("consolidated_into"):
+        raise ValueError(
+            f"Cannot modify consolidated source voucher '{fid}': active voucher is '{item['consolidated_into']}'."
+        )
+    if item.get("split_into"):
+        raise ValueError(
+            f"Cannot modify split source voucher '{fid}': active child vouchers are {item['split_into']}."
+        )
+    if item.get("status") == "archived":
+        raise ValueError(f"Cannot modify archived voucher '{fid}'.")
+    vid = item.get("voucher_id")
+    if vid:
+        grp = get_voucher_group(str(vid), groups_dir=groups_dir)
+        if grp and (grp.get("status") == "archived" or grp.get("merged_into") or grp.get("split_into")):
+            raise ValueError(f"Cannot modify archived source voucher '{vid}'.")
+
+
 def _recompute_batch_counts(batch: dict[str, Any]) -> dict[str, int]:
     all_items = batch.get("items") or []
-    items = [it for it in all_items if not it.get("consolidated_into") and not it.get("split_into")]
+    items = [it for it in all_items if not _is_item_obsolete(it)]
     completed = sum(1 for it in items if it.get("status") in _COMPLETED_ITEM_STATUSES)
     errors = sum(1 for it in items if it.get("status") == "failed")
     interrupted = sum(1 for it in items if it.get("status") == "interrupted")
@@ -143,6 +305,48 @@ def _recompute_batch_counts(batch: dict[str, Any]) -> dict[str, int]:
     batch["interrupted_count"] = interrupted
     batch["avg_latency_ms"] = round(sum(done_latencies) / len(done_latencies), 1) if done_latencies else 0.0
     return {"completed": completed, "errors": errors, "interrupted": interrupted}
+
+
+_TRANSIENT_OCR_MARKERS = ("503", "429", "high demand", "unavailable", "resource_exhausted", "rate limit", "timed out", "timeout")
+
+
+def _is_transient_ocr_error(err_text: Any) -> bool:
+    s = str(err_text or "").lower()
+    return any(m in s for m in _TRANSIENT_OCR_MARKERS)
+
+
+async def _run_extraction_with_backoff(
+    *,
+    page_jpegs: list[bytes],
+    file_id: str,
+    max_attempts: int = 4,
+    base_delay_s: float = 2.0,
+) -> dict[str, Any]:
+    """Retry transient 503/429/timeout OCR errors with exponential backoff."""
+    last_exc: Optional[Exception] = None
+    last_res: Optional[dict[str, Any]] = None
+    for attempt in range(max_attempts):
+        try:
+            res = await run_env_extraction(
+                page_jpegs=page_jpegs,
+                file_id=file_id,
+                keys=[],
+                extra_instructions="",
+                expected_values=None,
+                doc_type="auto",
+            )
+            if not res.get("error") or not _is_transient_ocr_error(res.get("error")) or attempt == max_attempts - 1:
+                return res
+            last_res = res
+        except Exception as exc:
+            last_exc = exc
+            if not _is_transient_ocr_error(exc) or attempt == max_attempts - 1:
+                raise
+        await asyncio.sleep(base_delay_s * (2 ** attempt))
+    if last_res is not None:
+        return last_res
+    assert last_exc is not None
+    raise last_exc
 
 
 async def _process_one_item(
@@ -158,6 +362,8 @@ async def _process_one_item(
     voucher_id = item.get("voucher_id")
     rp = _result_path(batch["batch_id"], file_id)
     async with sem:
+        if _is_item_obsolete(item):
+            return
         # Idempotency guard: never rerun or duplicate already-completed item results
         if item.get("status") in _COMPLETED_ITEM_STATUSES and rp.exists():
             return
@@ -168,19 +374,12 @@ async def _process_one_item(
             item["error"] = None
             _save_manifest(batch)
         if voucher_id:
-            update_voucher_status(voucher_id, "processing", groups_dir=groups_dir, audit_path=audit_path)
+            _safe_sync_voucher_status(voucher_id, "processing", groups_dir=groups_dir, audit_path=audit_path)
         t_item = time.perf_counter()
 
         try:
             pages = load_batch_item_pages(item, upload_dir=upload_dir)
-            res = await run_env_extraction(
-                page_jpegs=pages,
-                file_id=file_id,
-                keys=[],
-                extra_instructions="",
-                expected_values=None,
-                doc_type="auto",
-            )
+            res = await _run_extraction_with_backoff(page_jpegs=pages, file_id=file_id)
             if isinstance(res.get("extracted"), dict) and isinstance(res["extracted"].get("pages"), list) and len(res["extracted"]["pages"]) > 1:
                 res["extracted"] = consolidate_extracted_payload(res["extracted"], document_id=file_id)
             # Tag result strictly with its own item ID & label to prevent any mismatch
@@ -198,22 +397,29 @@ async def _process_one_item(
 
             _atomic_write_json(rp, res)
 
+            item["provider"] = res.get("provider") or batch.get("provider")
+            item["model_id"] = res.get("model_id") or batch.get("model_id")
             item["latency_ms"] = res.get("latency_ms", round((time.perf_counter() - t_item) * 1000, 1))
             item["input_tokens"] = res.get("input_tokens", 0)
             item["output_tokens"] = res.get("output_tokens", 0)
             item["error"] = res.get("error")
             if res.get("error"):
                 item["status"] = "failed"
+                item["retry_status"] = "retry_available"
             else:
                 ext_rev = bool((res.get("extracted") or {}).get("review_required"))
                 item["status"] = "review_required" if ext_rev else "extracted"
+                item["retry_status"] = "retried_succeeded" if item.get("retry_count", 0) > 0 else "completed"
         except Exception as exc:
+            item["provider"] = batch.get("provider")
+            item["model_id"] = batch.get("model_id")
             item["latency_ms"] = round((time.perf_counter() - t_item) * 1000, 1)
             item["error"] = f"{type(exc).__name__}: {exc}"
             item["status"] = "failed"
+            item["retry_status"] = "retry_available"
 
         if voucher_id:
-            update_voucher_status(
+            _safe_sync_voucher_status(
                 voucher_id,
                 item["status"],
                 reason=item.get("error") or "",
@@ -264,12 +470,30 @@ async def _run_batch_worker(
         if tasks:
             await asyncio.gather(*tasks)
 
-        _recompute_batch_counts(batch)
-        batch["status"] = "interrupted" if batch.get("interrupted_count", 0) > 0 else "completed"
-        batch["finished_at"] = datetime.now(timezone.utc).isoformat()
-        if batch.get("_t0"):
-            batch["total_elapsed_ms"] = round((time.perf_counter() - batch["_t0"]) * 1000, 1)
-        _save_manifest(batch)
+        with _REVIEW_LOCK:
+            latest = _BATCHES.get(batch_id) or batch
+            _recompute_batch_counts(latest)
+            latest["status"] = "interrupted" if latest.get("interrupted_count", 0) > 0 else "completed"
+            latest["finished_at"] = datetime.now(timezone.utc).isoformat()
+            if latest.get("_t0"):
+                latest["total_elapsed_ms"] = round((time.perf_counter() - latest["_t0"]) * 1000, 1)
+            _save_manifest(latest)
+            batch = latest
+
+        if batch["status"] == "completed" and len(get_active_review_items(batch)) >= 2 and not batch.get("auto_grouped_on_complete"):
+            try:
+                auto_group_batch(
+                    batch_id,
+                    batches_dir=BATCHES_DIR,
+                    groups_dir=groups_dir,
+                    upload_dir=upload_dir,
+                    audit_path=audit_path,
+                )
+            except Exception as exc:
+                with _REVIEW_LOCK:
+                    latest = _BATCHES.get(batch_id) or batch
+                    latest["auto_group_error"] = str(exc)
+                    _save_manifest(latest)
     finally:
         _TASKS.pop(batch_id, None)
 
@@ -309,6 +533,8 @@ def recover_interrupted_batches(
             continue
 
         for item in data.get("items") or []:
+            if _is_item_obsolete(item):
+                continue
             fid = item.get("file_id")
             vid = item.get("voucher_id")
             rp = _safe_child_path(b_dir, batch_id, "results", f"{fid}.json") if fid else None
@@ -331,14 +557,14 @@ def recover_interrupted_batches(
                     item["error"] = None
                     item["finished_at"] = item.get("finished_at") or res.get("created_at") or now_iso
                     if vid:
-                        update_voucher_status(str(vid), item["status"], groups_dir=g_dir, audit_path=a_path)
+                        _safe_sync_voucher_status(str(vid), item["status"], groups_dir=g_dir, audit_path=a_path)
                     continue
                 if isinstance(res, dict) and res.get("error"):
                     item["status"] = "failed"
                     item["error"] = res.get("error")
                     item["finished_at"] = item.get("finished_at") or now_iso
                     if vid:
-                        update_voucher_status(str(vid), "failed", reason=str(item["error"]), groups_dir=g_dir, audit_path=a_path)
+                        _safe_sync_voucher_status(str(vid), "failed", reason=str(item["error"]), groups_dir=g_dir, audit_path=a_path)
                     continue
 
             if st in ("queued", "processing", None, ""):
@@ -346,7 +572,7 @@ def recover_interrupted_batches(
                 item["error"] = "Interrupted by server restart; ready for retry."
                 item["finished_at"] = None
                 if vid:
-                    update_voucher_status(
+                    _safe_sync_voucher_status(
                         str(vid),
                         "interrupted",
                         reason="Interrupted by server restart",
@@ -411,6 +637,8 @@ def retry_interrupted_batch(
     retried_ids: list[str] = []
 
     for item in batch.get("items") or []:
+        if _is_item_obsolete(item):
+            continue
         fid = item.get("file_id")
         st = item.get("status")
         if st in _COMPLETED_ITEM_STATUSES:
@@ -432,8 +660,10 @@ def retry_interrupted_batch(
             item["status"] = "queued"
             item["error"] = None
             item["finished_at"] = None
+            item["retry_count"] = int(item.get("retry_count") or 0) + 1
+            item["retry_status"] = "retried"
             if item.get("voucher_id"):
-                update_voucher_status(str(item["voucher_id"]), "queued", groups_dir=groups_dir, audit_path=audit_path)
+                _safe_sync_voucher_status(str(item["voucher_id"]), "queued", groups_dir=groups_dir, audit_path=audit_path)
             retried_ids.append(str(fid))
 
     counts = _recompute_batch_counts(batch)
@@ -445,7 +675,11 @@ def retry_interrupted_batch(
 
     batch["status"] = "running"
     batch["finished_at"] = None
+    batch["auto_grouped_on_complete"] = False
     batch["_t0"] = time.perf_counter()
+    gs_path = _manifest_path(batch_id).parent / "grouping_summary.json"
+    if gs_path.exists():
+        gs_path.unlink(missing_ok=True)
     batch.setdefault("recovery_history", []).append(
         {
             "action": "retry_started",
@@ -613,7 +847,12 @@ def export_batch_document_results(batch_id: str, file_id: Optional[str] = None) 
     return docs
 
 
-def list_batches(batches_dir: Path = BATCHES_DIR) -> list[dict[str, Any]]:
+def list_batches(
+    batches_dir: Path = BATCHES_DIR,
+    *,
+    include_archived: bool = False,
+    archived_only: bool = False,
+) -> list[dict[str, Any]]:
     """List persisted batches sorted newest-first."""
     if not batches_dir.exists():
         return []
@@ -622,6 +861,11 @@ def list_batches(batches_dir: Path = BATCHES_DIR) -> list[dict[str, Any]]:
         try:
             data = json.loads(mpath.read_text(encoding="utf-8"))
         except Exception:
+            continue
+        is_archived = bool(data.get("archived", False))
+        if archived_only and not is_archived:
+            continue
+        if not archived_only and not include_archived and is_archived:
             continue
         summaries.append(
             {
@@ -633,8 +877,13 @@ def list_batches(batches_dir: Path = BATCHES_DIR) -> list[dict[str, Any]]:
                 "total_images": data.get("total_images", 0),
                 "completed_count": data.get("completed_count", 0),
                 "error_count": data.get("error_count", 0),
+                "total_elapsed_ms": data.get("total_elapsed_ms", 0.0),
                 "started_at": data.get("started_at"),
                 "finished_at": data.get("finished_at"),
+                "archived": is_archived,
+                "archived_at": data.get("archived_at"),
+                "archived_by": data.get("archived_by"),
+                "archive_reason": data.get("archive_reason"),
             }
         )
     summaries.sort(key=lambda b: b.get("started_at") or "", reverse=True)
@@ -769,8 +1018,13 @@ def _reannotate_extracted_document(
         )
 
     clean_tables: list[dict[str, Any]] = []
+    seen_tables: set[tuple[Any, ...]] = set()
+    supporting_roles = {"INWARD_CHECKLIST", "DELIVERY_NOTE", "PURCHASE_ORDER", "OTHER_SUPPORTING_DOCUMENT"}
     for t_idx, tbl in enumerate(raw_tables_in):
         if not isinstance(tbl, dict):
+            continue
+        source_role = str(tbl.get("source_role") or "").strip().upper()
+        if tbl.get("is_supporting") or source_role in supporting_roles:
             continue
         title = str(tbl.get("title") or tbl.get("table_name") or f"Table {t_idx + 1}").strip() or f"Table {t_idx + 1}"
         try:
@@ -791,14 +1045,28 @@ def _reannotate_extracted_document(
                 norm_rows.append({str(k): ("" if v is None else str(v)) for k, v in r.items()})
         if not cols and norm_rows and isinstance(norm_rows[0], dict):
             cols = list(norm_rows[0].keys())
-        clean_tables.append(
-            {
-                "title": title,
-                "source_page": t_page,
-                "columns": cols,
-                "rows": norm_rows,
-            }
+        norm_sig = (
+            t_page,
+            tuple(cols),
+            tuple(tuple(r) if isinstance(r, list) else tuple(sorted(r.items())) for r in norm_rows),
         )
+        # Deduplicate exact repeated tables on the same page
+        if norm_sig in seen_tables:
+            continue
+        seen_tables.add(norm_sig)
+        table_entry: dict[str, Any] = {
+            "title": title,
+            "table_name": str(tbl.get("table_name") or title),
+            "source_page": t_page,
+            "columns": cols,
+            "headers": cols,
+            "rows": norm_rows,
+        }
+        if tbl.get("source_document_id"):
+            table_entry["source_document_id"] = tbl["source_document_id"]
+        if source_role:
+            table_entry["source_role"] = source_role
+        clean_tables.append(table_entry)
 
     out_doc = {
         "document_title": doc_title,
@@ -1007,6 +1275,7 @@ def save_document_corrections(
 
     with _REVIEW_LOCK:
         batch, item, res = _load_batch_and_result_for_update(batch_id, file_id)
+        _assert_item_mutable(item, groups_dir=groups_dir)
         raw_extracted_before = copy.deepcopy(res.get("extracted"))
         prev_effective = copy.deepcopy(res.get("corrected_extracted") or raw_extracted_before or {})
 
@@ -1101,6 +1370,7 @@ def mark_document_reviewed(
     """
     with _REVIEW_LOCK:
         batch, item, res = _load_batch_and_result_for_update(batch_id, file_id)
+        _assert_item_mutable(item, groups_dir=groups_dir)
         if item.get("status") == "failed":
             raise ValueError("Cannot mark a failed extraction as reviewed.")
 
@@ -1189,8 +1459,41 @@ def get_result_audit_events(
 
     res = get_voucher_result(batch_id, file_id)
     vid = (res or {}).get("voucher_id") or (file_id if file_id.startswith("v_") else None)
+    lineage_ids: set[str] = {file_id}
+    if vid:
+        lineage_ids.add(str(vid))
+    if isinstance(res, dict):
+        for mf in res.get("merged_from") or []:
+            if mf:
+                lineage_ids.add(str(mf))
+        if res.get("split_from"):
+            lineage_ids.add(str(res["split_from"]))
+        for sd in res.get("source_documents") or []:
+            if isinstance(sd, dict):
+                if sd.get("file_id"):
+                    lineage_ids.add(str(sd["file_id"]))
+                if sd.get("voucher_id"):
+                    lineage_ids.add(str(sd["voucher_id"]))
+
+    seen_event_ids: set[str] = set()
+    if correction_audit_path.exists():
+        for line in correction_audit_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            ev = json.loads(line)
+            if ev.get("batch_id") == batch_id and (
+                ev.get("file_id") in lineage_ids or ev.get("voucher_id") in lineage_ids
+            ):
+                eid = str(ev.get("event_id") or "")
+                if eid:
+                    seen_event_ids.add(eid)
+                events.append(ev)
+
     if vid:
         for gev in get_voucher_audit_events(vid, audit_path=grouping_audit_path):
+            eid = str(gev.get("event_id") or "")
+            if eid and eid in seen_event_ids:
+                continue
             events.append(
                 {
                     "event_id": gev.get("event_id"),
@@ -1289,6 +1592,7 @@ def _build_page_ui_refs(grp_pages: list[dict[str, Any]], fallback_id: str) -> li
 def sync_merged_voucher_to_batches(
     merged_group: dict[str, Any],
     *,
+    grouping_origin: Optional[str] = None,
     batches_dir: Optional[Path] = None,
     groups_dir: Optional[Path] = None,
     audit_path: Optional[Path] = None,
@@ -1327,7 +1631,7 @@ def sync_merged_voucher_to_batches(
             src_by_vid: dict[str, dict[str, Any]] = {}
             for it in items:
                 vid_key = str(it.get("voucher_id") or it.get("file_id") or "")
-                if vid_key in merged_set and not it.get("consolidated_into") and not it.get("split_into"):
+                if vid_key in merged_set and not _is_item_obsolete(it):
                     src_by_vid[vid_key] = it
             ordered_srcs = [src_by_vid[vid] for vid in merged_from if vid in src_by_vid]
             if len(ordered_srcs) < 2:
@@ -1420,6 +1724,7 @@ def sync_merged_voucher_to_batches(
                 "source_documents": source_documents,
                 "page_ocr_map": page_doc_by_key,
                 "consolidated": True,
+                "grouping_origin": grouping_origin or "manual_merged",
                 "extracted": cons,
                 "reviewed_snapshot": None,
                 "review_history": [],
@@ -1451,6 +1756,7 @@ def sync_merged_voucher_to_batches(
                     "status": cons_status,
                     "merged_from": list(merged_from),
                     "consolidated": True,
+                    "grouping_origin": grouping_origin or "manual_merged",
                     "latency_ms": sum(float(s.get("latency_ms") or 0) for s in ordered_srcs),
                     "input_tokens": sum(int(s.get("input_tokens") or 0) for s in ordered_srcs),
                     "output_tokens": sum(int(s.get("output_tokens") or 0) for s in ordered_srcs),
@@ -1460,7 +1766,7 @@ def sync_merged_voucher_to_batches(
                 }
             )
             new_batch["total_files"] = sum(
-                1 for it in new_batch["items"] if not it.get("consolidated_into") and not it.get("split_into")
+                1 for it in new_batch["items"] if not _is_item_obsolete(it)
             )
             _recompute_batch_counts(new_batch)
 
@@ -1469,7 +1775,7 @@ def sync_merged_voucher_to_batches(
             if bid in _BATCHES:
                 _BATCHES[bid] = new_batch
 
-            update_voucher_status(
+            _safe_sync_voucher_status(
                 merged_vid,
                 cons_status,
                 actor="transaction_consolidator",
@@ -1587,10 +1893,10 @@ def sync_split_vouchers_to_batches(
                         "finished_at": datetime.now(timezone.utc).isoformat(),
                     }
                 )
-                update_voucher_status(cid, child_status, groups_dir=g_dir, audit_path=a_path)
+                _safe_sync_voucher_status(cid, child_status, groups_dir=g_dir, audit_path=a_path)
 
             new_batch["total_files"] = sum(
-                1 for it in new_batch["items"] if not it.get("consolidated_into") and not it.get("split_into")
+                1 for it in new_batch["items"] if not _is_item_obsolete(it)
             )
             _recompute_batch_counts(new_batch)
             _atomic_write_json(mpath, _public_batch_view(new_batch))
@@ -1599,3 +1905,878 @@ def sync_split_vouchers_to_batches(
             updated_batches.append(bid)
 
     return updated_batches
+
+
+def _extract_page_ocr_map(res: Optional[dict[str, Any]], item: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Build a keyed `{file_id:page_idx -> page_ocr_dict}` map from a batch item result."""
+    if not isinstance(res, dict):
+        return {}
+    page_map: dict[str, dict[str, Any]] = {
+        str(k): copy.deepcopy(v)
+        for k, v in (res.get("page_ocr_map") or {}).items()
+        if isinstance(v, dict)
+    }
+    if page_map:
+        return page_map
+
+    ui_pages = res.get("pages") or item.get("pages") or []
+    ext_obj = res.get("corrected_extracted") or res.get("extracted") or {}
+    if isinstance(ext_obj, dict):
+        ext_pages = ext_obj.get("pages") if isinstance(ext_obj.get("pages"), list) else []
+        if ext_pages:
+            for idx_p, pref in enumerate(ui_pages):
+                if idx_p < len(ext_pages) and isinstance(ext_pages[idx_p], dict):
+                    pkey = f"{pref.get('file_id')}:{pref.get('page_idx', 0)}"
+                    page_map[pkey] = copy.deepcopy(ext_pages[idx_p])
+        elif len(ui_pages) == 1:
+            pref = ui_pages[0]
+            pkey = f"{pref.get('file_id')}:{pref.get('page_idx', 0)}"
+            page_map[pkey] = copy.deepcopy(ext_obj)
+    return page_map
+
+
+def _rebuild_doc_from_page_docs(page_docs: list[dict[str, Any]], voucher_id: str) -> dict[str, Any]:
+    """Rebuild single- or multi-page extracted payload while keeping original OCR dicts intact."""
+    if len(page_docs) == 1:
+        return copy.deepcopy(page_docs[0])
+    return consolidate_transaction_pages(page_docs, document_id=voucher_id)
+
+
+def _remap_corrected_extracted_order(corr_ext: dict[str, Any], new_order: list[int], voucher_id: str) -> dict[str, Any]:
+    """Reorder pages and remap `source_page` metadata inside `corrected_extracted` after page reorder."""
+    updated = copy.deepcopy(corr_ext)
+    old_to_new = {old_idx + 1: new_idx + 1 for new_idx, old_idx in enumerate(new_order)}
+    pages = updated.get("pages")
+    if isinstance(pages, list) and len(pages) == len(new_order):
+        reordered_pages: list[dict[str, Any]] = []
+        for new_idx, old_idx in enumerate(new_order):
+            pg = copy.deepcopy(pages[old_idx])
+            if isinstance(pg, dict) and "source_page" in pg:
+                pg["source_page"] = new_idx + 1
+            reordered_pages.append(pg)
+        if "primary_role" in updated and "supporting_documents" in updated:
+            return consolidate_transaction_pages(reordered_pages, document_id=voucher_id)
+        updated["pages"] = reordered_pages
+
+    for coll_key in ("fields", "tables", "supporting_documents"):
+        coll = updated.get(coll_key)
+        if isinstance(coll, list):
+            for entry in coll:
+                if isinstance(entry, dict) and entry.get("source_page") is not None:
+                    try:
+                        sp = int(entry["source_page"])
+                        if sp in old_to_new:
+                            entry["source_page"] = old_to_new[sp]
+                    except (TypeError, ValueError):
+                        pass
+    return updated
+
+
+def sync_reordered_voucher_to_batches(
+    updated_group: dict[str, Any],
+    new_order: Optional[list[int]] = None,
+    *,
+    batches_dir: Optional[Path] = None,
+    groups_dir: Optional[Path] = None,
+    audit_path: Optional[Path] = None,
+) -> list[str]:
+    """Synchronize page reorder operations into batch manifests and persisted result records."""
+    b_dir = batches_dir or BATCHES_DIR
+    g_dir = groups_dir or VOUCHER_GROUPS_DIR
+    a_path = audit_path or GROUPING_AUDIT_FILE
+    vid = str(updated_group.get("voucher_id") or "").strip()
+    if not vid or not b_dir.exists():
+        return []
+
+    validate_safe_id(vid, "voucher_id")
+    updated_batches: list[str] = []
+    new_grp_pages = list(updated_group.get("pages") or [])
+
+    with _REVIEW_LOCK:
+        for mpath in sorted(b_dir.glob("b_*/manifest.json")):
+            bid = mpath.parent.name
+            try:
+                batch = _BATCHES[bid] if bid in _BATCHES else json.loads(mpath.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            target_idx = next(
+                (
+                    idx
+                    for idx, it in enumerate(batch.get("items") or [])
+                    if (it.get("file_id") == vid or it.get("voucher_id") == vid) and not _is_item_obsolete(it)
+                ),
+                None,
+            )
+            if target_idx is None:
+                continue
+
+            new_batch = copy.deepcopy(batch)
+            target_it = new_batch["items"][target_idx]
+            target_it["pages"] = copy.deepcopy(new_grp_pages)
+            target_it["page_count"] = len(new_grp_pages)
+
+            rp = _safe_child_path(b_dir, bid, "results", f"{target_it['file_id']}.json")
+            if rp.exists():
+                old_res = json.loads(rp.read_text(encoding="utf-8"))
+                page_map = _extract_page_ocr_map(old_res, target_it)
+                new_res = copy.deepcopy(old_res)
+                new_res["pages"] = _build_page_ui_refs(new_grp_pages, target_it["file_id"])
+                new_res["page_count"] = len(new_grp_pages)
+                if page_map:
+                    new_res["page_ocr_map"] = page_map
+                    reordered_docs = [
+                        copy.deepcopy(page_map[f"{p.get('file_id')}:{p.get('page_idx', 0)}"])
+                        for p in new_grp_pages
+                        if f"{p.get('file_id')}:{p.get('page_idx', 0)}" in page_map
+                    ]
+                    if len(reordered_docs) == len(new_grp_pages) and reordered_docs:
+                        new_res["extracted"] = _rebuild_doc_from_page_docs(reordered_docs, vid)
+                if isinstance(new_res.get("corrected_extracted"), dict) and new_order:
+                    new_res["corrected_extracted"] = _remap_corrected_extracted_order(
+                        new_res["corrected_extracted"],
+                        new_order,
+                        vid,
+                    )
+                new_res["updated_at"] = datetime.now(timezone.utc).isoformat()
+                _atomic_write_json(rp, new_res)
+
+            _safe_sync_voucher_status(
+                vid,
+                str(target_it.get("status") or "extracted"),
+                actor="reviewer",
+                reason="Synced status after page reorder",
+                groups_dir=g_dir,
+                audit_path=a_path,
+            )
+            _recompute_batch_counts(new_batch)
+            _atomic_write_json(mpath, _public_batch_view(new_batch))
+            if bid in _BATCHES:
+                _BATCHES[bid] = new_batch
+            updated_batches.append(bid)
+
+    return updated_batches
+
+
+def sync_moved_page_to_batches(
+    move_result: dict[str, Any],
+    file_id: str,
+    page_idx: int,
+    *,
+    batches_dir: Optional[Path] = None,
+    groups_dir: Optional[Path] = None,
+    audit_path: Optional[Path] = None,
+) -> list[str]:
+    """Synchronize move-page operations into batch manifests and persisted result records."""
+    b_dir = batches_dir or BATCHES_DIR
+    g_dir = groups_dir or VOUCHER_GROUPS_DIR
+    a_path = audit_path or GROUPING_AUDIT_FILE
+    src_grp = move_result.get("source") or {}
+    dst_grp = move_result.get("target") or {}
+    src_vid = str(src_grp.get("voucher_id") or "").strip()
+    dst_vid = str(dst_grp.get("voucher_id") or "").strip()
+    if not src_vid or not dst_vid or not b_dir.exists():
+        return []
+
+    validate_safe_id(src_vid, "voucher_id")
+    validate_safe_id(dst_vid, "voucher_id")
+    moved_key = f"{file_id}:{int(page_idx)}"
+    updated_batches: list[str] = []
+
+    with _REVIEW_LOCK:
+        # Locate moved page OCR doc across any batch containing source first
+        global_moved_doc: Optional[dict[str, Any]] = None
+        src_orig_status: Optional[str] = None
+        for mpath in sorted(b_dir.glob("b_*/manifest.json")):
+            bid = mpath.parent.name
+            try:
+                batch = _BATCHES[bid] if bid in _BATCHES else json.loads(mpath.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            src_it = next(
+                (
+                    it
+                    for it in batch.get("items") or []
+                    if (it.get("file_id") == src_vid or it.get("voucher_id") == src_vid) and not _is_item_obsolete(it)
+                ),
+                None,
+            )
+            if src_it:
+                src_orig_status = src_it.get("status")
+                rp = _safe_child_path(b_dir, bid, "results", f"{src_it['file_id']}.json")
+                if rp.exists():
+                    pm = _extract_page_ocr_map(json.loads(rp.read_text(encoding="utf-8")), src_it)
+                    if moved_key in pm:
+                        global_moved_doc = copy.deepcopy(pm[moved_key])
+                        break
+
+        for mpath in sorted(b_dir.glob("b_*/manifest.json")):
+            bid = mpath.parent.name
+            try:
+                batch = _BATCHES[bid] if bid in _BATCHES else json.loads(mpath.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            items = batch.get("items") or []
+            src_idx = next(
+                (
+                    idx
+                    for idx, it in enumerate(items)
+                    if (it.get("file_id") == src_vid or it.get("voucher_id") == src_vid) and not _is_item_obsolete(it)
+                ),
+                None,
+            )
+            dst_idx = next(
+                (
+                    idx
+                    for idx, it in enumerate(items)
+                    if (it.get("file_id") == dst_vid or it.get("voucher_id") == dst_vid) and not _is_item_obsolete(it)
+                ),
+                None,
+            )
+            if src_idx is None and dst_idx is None:
+                continue
+
+            new_batch = copy.deepcopy(batch)
+            src_was_status = new_batch["items"][src_idx].get("status") if src_idx is not None else src_orig_status
+
+            if src_idx is not None:
+                src_it = new_batch["items"][src_idx]
+                new_src_pages = copy.deepcopy(src_grp.get("pages") or [])
+                if not new_src_pages or src_grp.get("status") == "archived":
+                    src_it["pages"] = []
+                    src_it["page_count"] = 0
+                    src_it["status"] = "archived"
+                    src_it["moved_into"] = dst_vid
+                    src_it["consolidated_into"] = dst_vid
+                else:
+                    src_rp = _safe_child_path(b_dir, bid, "results", f"{src_it['file_id']}.json")
+                    src_it["pages"] = new_src_pages
+                    src_it["page_count"] = len(new_src_pages)
+                    if src_rp.exists():
+                        old_src_res = json.loads(src_rp.read_text(encoding="utf-8"))
+                        src_map = _extract_page_ocr_map(old_src_res, src_it)
+                        if moved_key in src_map and global_moved_doc is None:
+                            global_moved_doc = copy.deepcopy(src_map[moved_key])
+                        src_map.pop(moved_key, None)
+                        rem_docs = [
+                            copy.deepcopy(src_map[f"{p.get('file_id')}:{p.get('page_idx', 0)}"])
+                            for p in new_src_pages
+                            if f"{p.get('file_id')}:{p.get('page_idx', 0)}" in src_map
+                        ]
+                        new_src_res = copy.deepcopy(old_src_res)
+                        new_src_res["pages"] = _build_page_ui_refs(new_src_pages, src_it["file_id"])
+                        new_src_res["page_count"] = len(new_src_pages)
+                        new_src_res["page_ocr_map"] = src_map
+                        if len(rem_docs) == len(new_src_pages) and rem_docs:
+                            new_src_ext = _rebuild_doc_from_page_docs(rem_docs, src_vid)
+                            new_src_res["extracted"] = new_src_ext
+                            new_src_res.pop("corrected_extracted", None)
+                            new_src_res["consolidated"] = len(new_src_pages) > 1
+                            src_status = "review_required" if new_src_ext.get("review_required") else (
+                                "reviewed" if src_it.get("status") in ("reviewed", "approved") else "extracted"
+                            )
+                            src_it["status"] = src_status
+                            _safe_sync_voucher_status(
+                                src_vid,
+                                src_status,
+                                actor="reviewer",
+                                reason="Synced status after page move",
+                                groups_dir=g_dir,
+                                audit_path=a_path,
+                            )
+                        new_src_res["updated_at"] = datetime.now(timezone.utc).isoformat()
+                        _atomic_write_json(src_rp, new_src_res)
+
+            if dst_idx is not None:
+                dst_it = new_batch["items"][dst_idx]
+                new_dst_pages = copy.deepcopy(dst_grp.get("pages") or [])
+                dst_rp = _safe_child_path(b_dir, bid, "results", f"{dst_it['file_id']}.json")
+                dst_it["pages"] = new_dst_pages
+                dst_it["page_count"] = len(new_dst_pages)
+                dst_was_status = dst_it.get("status")
+                if dst_rp.exists():
+                    old_dst_res = json.loads(dst_rp.read_text(encoding="utf-8"))
+                    dst_map = _extract_page_ocr_map(old_dst_res, dst_it)
+                    if global_moved_doc is not None:
+                        dst_map[moved_key] = copy.deepcopy(global_moved_doc)
+                    dst_docs = [
+                        copy.deepcopy(dst_map[f"{p.get('file_id')}:{p.get('page_idx', 0)}"])
+                        for p in new_dst_pages
+                        if f"{p.get('file_id')}:{p.get('page_idx', 0)}" in dst_map
+                    ]
+                    new_dst_res = copy.deepcopy(old_dst_res)
+                    new_dst_res["pages"] = _build_page_ui_refs(new_dst_pages, dst_it["file_id"])
+                    new_dst_res["page_count"] = len(new_dst_pages)
+                    new_dst_res["page_ocr_map"] = dst_map
+                    if len(dst_docs) == len(new_dst_pages) and dst_docs:
+                        new_dst_ext = _rebuild_doc_from_page_docs(dst_docs, dst_vid)
+                        new_dst_res["extracted"] = new_dst_ext
+                        new_dst_res.pop("corrected_extracted", None)
+                        new_dst_res["consolidated"] = len(new_dst_pages) > 1
+                        dst_status = "review_required" if new_dst_ext.get("review_required") else (
+                            "reviewed"
+                            if dst_was_status in ("reviewed", "approved")
+                            and src_was_status in ("reviewed", "approved")
+                            else "extracted"
+                        )
+                        dst_it["status"] = dst_status
+                        _safe_sync_voucher_status(
+                            dst_vid,
+                            dst_status,
+                            actor="reviewer",
+                            reason="Synced status after page move",
+                            groups_dir=g_dir,
+                            audit_path=a_path,
+                        )
+                    new_dst_res["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    _atomic_write_json(dst_rp, new_dst_res)
+
+            new_batch["total_files"] = sum(1 for it in new_batch["items"] if not _is_item_obsolete(it))
+            _recompute_batch_counts(new_batch)
+            _atomic_write_json(mpath, _public_batch_view(new_batch))
+            if bid in _BATCHES:
+                _BATCHES[bid] = new_batch
+            updated_batches.append(bid)
+
+    return updated_batches
+
+
+def _rejected_suggestions_path(batch_id: str, *, batches_dir: Optional[Path] = None) -> Path:
+    validate_safe_id(batch_id, "batch_id")
+    b_dir = batches_dir or BATCHES_DIR
+    return _safe_child_path(b_dir, batch_id, "rejected_suggestions.json")
+
+
+def get_rejected_suggestions(batch_id: str, *, batches_dir: Optional[Path] = None) -> list[dict[str, Any]]:
+    path = _rejected_suggestions_path(batch_id, batches_dir=batches_dir)
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return list(data) if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def get_rejected_pair_keys(batch_id: str, *, batches_dir: Optional[Path] = None) -> set[tuple[str, ...]]:
+    keys: set[tuple[str, ...]] = set()
+    for entry in get_rejected_suggestions(batch_id, batches_dir=batches_dir):
+        pk = entry.get("pair_key") or entry.get("voucher_ids") or []
+        if isinstance(pk, list) and len(pk) >= 2:
+            keys.add(tuple(sorted(str(v) for v in pk)))
+    return keys
+
+
+def reject_suggested_group(
+    batch_id: str,
+    voucher_ids: list[str],
+    *,
+    actor: str = "reviewer",
+    reason: str = "",
+    batches_dir: Optional[Path] = None,
+    groups_dir: Optional[Path] = None,
+    audit_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Persistently reject a medium-confidence grouping suggestion so those documents stay separate."""
+    validate_safe_id(batch_id, "batch_id")
+    if len(voucher_ids) < 2:
+        raise ValueError("At least 2 voucher_ids are required to reject a suggested group.")
+    clean_ids: list[str] = []
+    for vid in voucher_ids:
+        validate_safe_id(str(vid), "voucher_id")
+        if str(vid) in clean_ids:
+            raise ValueError(f"Duplicate voucher_id in reject request: {vid}")
+        clean_ids.append(str(vid))
+
+    b_dir = batches_dir or BATCHES_DIR
+    g_dir = groups_dir or VOUCHER_GROUPS_DIR
+    a_path = audit_path or GROUPING_AUDIT_FILE
+    mp = _safe_child_path(b_dir, batch_id, "manifest.json")
+    if not mp.exists():
+        raise FileNotFoundError(f"Batch not found: {batch_id}")
+
+    for vid in clean_ids:
+        grp = get_voucher_group(vid, groups_dir=g_dir)
+        if not grp or grp.get("status") == "archived":
+            raise ValueError(f"Voucher '{vid}' no longer exists or is already merged/archived.")
+
+    pair_key = sorted(clean_ids)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    clean_actor = (actor or "reviewer").strip() or "reviewer"
+    clean_reason = (reason or "Reviewer kept documents separate").strip()
+
+    with _REVIEW_LOCK:
+        existing = get_rejected_suggestions(batch_id, batches_dir=b_dir)
+        already = next((e for e in existing if sorted(e.get("pair_key") or []) == pair_key), None)
+        if not already:
+            record = {
+                "pair_key": pair_key,
+                "voucher_ids": clean_ids,
+                "rejected_by": clean_actor,
+                "rejected_at": now_iso,
+                "reason": clean_reason,
+            }
+            existing.append(record)
+            _atomic_write_json(_rejected_suggestions_path(batch_id, batches_dir=b_dir), existing)
+            _append_audit_event(
+                operation="reject_suggestion",
+                actor=clean_actor,
+                voucher_id=clean_ids[0],
+                affected_voucher_ids=clean_ids,
+                before_pages={},
+                after_pages={},
+                details={"batch_id": batch_id, "pair_key": pair_key, "reason": clean_reason},
+                audit_path=a_path,
+            )
+        else:
+            record = already
+
+    return {"status": "rejected", "batch_id": batch_id, "rejection": record}
+
+
+def auto_group_batch(
+    batch_id: str,
+    *,
+    auto_merge: bool = True,
+    actor: str = "auto_grouper",
+    batches_dir: Optional[Path] = None,
+    groups_dir: Optional[Path] = None,
+    upload_dir: Optional[Path] = None,
+    audit_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Run high-confidence auto-grouping on a batch, persist merged groups, and filter rejected suggestions."""
+    validate_safe_id(batch_id, "batch_id")
+    b_dir = batches_dir or BATCHES_DIR
+    g_dir = groups_dir or VOUCHER_GROUPS_DIR
+    u_dir = upload_dir or UPLOAD_DIR
+    a_path = audit_path or GROUPING_AUDIT_FILE
+    mp = _safe_child_path(b_dir, batch_id, "manifest.json")
+    if not mp.exists():
+        raise FileNotFoundError(f"Batch not found: {batch_id}")
+
+    batch = _BATCHES[batch_id] if batch_id in _BATCHES else json.loads(mp.read_text(encoding="utf-8"))
+    records: list[dict[str, Any]] = []
+    for item in sorted(batch.get("items") or [], key=lambda it: it.get("index", 0)):
+        if _is_item_obsolete(item):
+            continue
+        vid = item.get("voucher_id") or item.get("file_id")
+        if not vid:
+            continue
+        grp = get_voucher_group(str(vid), groups_dir=g_dir)
+        if not grp or grp.get("status") == "archived":
+            continue
+        rp = _safe_child_path(b_dir, batch_id, "results", f"{vid}.json")
+        if not rp.exists():
+            continue
+        res = json.loads(rp.read_text(encoding="utf-8"))
+        if not res or not res.get("extracted"):
+            continue
+        records.append({"voucher_id": str(vid), "group": grp, "extracted": res["extracted"]})
+
+    analysis = analyze_and_group_vouchers(
+        records,
+        auto_merge=auto_merge,
+        actor=actor,
+        groups_dir=g_dir,
+        upload_dir=u_dir,
+        audit_path=a_path,
+    )
+    if auto_merge:
+        for merged_meta in analysis.get("auto_merged") or []:
+            mvid = merged_meta.get("merged_voucher_id")
+            if mvid:
+                mgrp = get_voucher_group(mvid, groups_dir=g_dir)
+                if mgrp:
+                    sync_merged_voucher_to_batches(
+                        mgrp,
+                        grouping_origin="auto_grouped",
+                        batches_dir=b_dir,
+                        groups_dir=g_dir,
+                        audit_path=a_path,
+                    )
+        with _REVIEW_LOCK:
+            latest = _BATCHES[batch_id] if batch_id in _BATCHES else json.loads(mp.read_text(encoding="utf-8"))
+            latest["auto_grouped_on_complete"] = True
+            latest.pop("auto_group_error", None)
+            _recompute_batch_counts(latest)
+            _atomic_write_json(mp, _public_batch_view(latest))
+            if batch_id in _BATCHES:
+                _BATCHES[batch_id] = latest
+
+    rejected_keys = get_rejected_pair_keys(batch_id, batches_dir=b_dir)
+    if rejected_keys:
+        analysis["suggested_groups"] = [
+            s
+            for s in analysis.get("suggested_groups") or []
+            if tuple(sorted(str(v) for v in (s.get("voucher_ids") or []))) not in rejected_keys
+        ]
+    return analysis
+
+
+class BatchDeletionError(ValueError):
+    """Raised when batch deletion is blocked by a safety gate."""
+
+
+def delete_batch(
+    batch_id: str,
+    *,
+    batches_dir: Optional[Path] = None,
+    upload_dir: Optional[Path] = None,
+    groups_dir: Optional[Path] = None,
+    drafts_dir: Optional[Path] = None,
+    prep_dir: Optional[Path] = None,
+    upload_index_path: Optional[Path] = None,
+    idempotency_store_path: Optional[Path] = None,
+    audit_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """
+    Safely delete a batch and all unshared associated records (manifest, OCR results,
+    original uploads/page images, voucher group files, accounting drafts/prep, and
+    upload_index entries).
+
+    Safety gates:
+    - Blocks deletion while extraction is running.
+    - Blocks deletion if any voucher in the batch has a COMMITTED Tally import in
+      idempotency_store.json or accounting_prep records, and never deletes
+      idempotency_store.json entries.
+    - Preserves uploads, voucher groups, and upload_index entries still referenced
+      by any other batch.
+    """
+    validate_safe_id(batch_id, "batch_id")
+    b_dir = batches_dir or BATCHES_DIR
+    u_dir = upload_dir or UPLOAD_DIR
+    g_dir = groups_dir or VOUCHER_GROUPS_DIR
+    d_dir = drafts_dir or ACCOUNTING_DRAFTS_DIR
+    p_dir = prep_dir or ACCOUNTING_PREP_DIR
+    idx_path = upload_index_path or UPLOAD_INDEX_FILE
+    idem_path = idempotency_store_path or IDEMPOTENCY_STORE_FILE
+    a_path = audit_path or GROUPING_AUDIT_FILE
+
+    batch_path = _safe_child_path(b_dir, batch_id)
+    mp = _safe_child_path(batch_path, "manifest.json")
+    if not mp.exists():
+        raise FileNotFoundError(f"Batch not found: {batch_id}")
+
+    with _REVIEW_LOCK:
+        # 1. Running extraction gate
+        task = _TASKS.get(batch_id)
+        if task is not None and not task.done():
+            raise BatchDeletionError(
+                f"Cannot delete batch '{batch_id}' while extraction is running."
+            )
+        manifest = json.loads(mp.read_text(encoding="utf-8"))
+        if str(manifest.get("status") or "").lower() == "running":
+            raise BatchDeletionError(
+                f"Cannot delete batch '{batch_id}' while batch status is 'running'."
+            )
+
+        # 2. Tally import / idempotency protection gate
+        idem_vouchers: dict[str, Any] = {}
+        if idem_path.exists():
+            try:
+                idem_data = json.loads(idem_path.read_text(encoding="utf-8"))
+                idem_vouchers = idem_data.get("vouchers") or {}
+            except Exception:
+                idem_vouchers = {}
+
+        prep_files = sorted(p_dir.glob(f"{batch_id}__*.json")) if p_dir.exists() else []
+        for pf in prep_files:
+            try:
+                prep_rec = json.loads(pf.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            uid = str(prep_rec.get("voucher_uid") or "").strip()
+            tally_status = str(prep_rec.get("tally_status") or "").upper()
+            idem_state = str((idem_vouchers.get(uid) or {}).get("state") or "").upper() if uid else ""
+            if tally_status == "COMMITTED" or idem_state == "COMMITTED":
+                raise BatchDeletionError(
+                    f"Cannot delete batch '{batch_id}': it contains Tally-imported (COMMITTED) voucher(s)."
+                )
+
+        # 3. Collect IDs owned by target batch vs referenced by other batches
+        target_fids: set[str] = set()
+        target_vids: set[str] = set()
+        for it in manifest.get("items") or []:
+            if it.get("file_id"):
+                target_fids.add(str(it["file_id"]))
+            if it.get("voucher_id"):
+                target_vids.add(str(it["voucher_id"]))
+            elif it.get("file_id"):
+                target_vids.add(str(it["file_id"]))
+            for src_vid in it.get("merged_from") or []:
+                if src_vid:
+                    target_vids.add(str(src_vid))
+            for src_vid in it.get("split_from") or []:
+                if src_vid:
+                    target_vids.add(str(src_vid))
+            for p in it.get("pages") or []:
+                if isinstance(p, dict) and p.get("file_id"):
+                    target_fids.add(str(p["file_id"]))
+
+        other_fids: set[str] = set()
+        other_vids: set[str] = set()
+        if b_dir.exists():
+            for other_mp in b_dir.glob("b_*/manifest.json"):
+                if other_mp.parent.name == batch_id:
+                    continue
+                try:
+                    other_m = json.loads(other_mp.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                for it in other_m.get("items") or []:
+                    if it.get("file_id"):
+                        other_fids.add(str(it["file_id"]))
+                    if it.get("voucher_id"):
+                        other_vids.add(str(it["voucher_id"]))
+                    elif it.get("file_id"):
+                        other_vids.add(str(it["file_id"]))
+                    for src_vid in it.get("merged_from") or []:
+                        if src_vid:
+                            other_vids.add(str(src_vid))
+                    for src_vid in it.get("split_from") or []:
+                        if src_vid:
+                            other_vids.add(str(src_vid))
+                    for p in it.get("pages") or []:
+                        if isinstance(p, dict) and p.get("file_id"):
+                            other_fids.add(str(p["file_id"]))
+
+        # 4. Delete accounting drafts & prep files for this batch
+        deleted_drafts = 0
+        if d_dir.exists():
+            for df in d_dir.glob(f"{batch_id}__*.json"):
+                try:
+                    df.unlink()
+                    deleted_drafts += 1
+                except FileNotFoundError:
+                    pass
+
+        deleted_prep = 0
+        for pf in prep_files:
+            try:
+                pf.unlink()
+                deleted_prep += 1
+            except FileNotFoundError:
+                pass
+
+        # 5. Delete unshared voucher group records
+        deleted_vouchers = 0
+        if g_dir.exists():
+            for vid in sorted(target_vids - other_vids):
+                try:
+                    validate_safe_id(vid, "voucher_id")
+                except ValueError:
+                    continue
+                vp = _safe_child_path(g_dir, f"{vid}.json")
+                if vp.exists():
+                    vp.unlink()
+                    deleted_vouchers += 1
+
+        # 6. Delete unshared upload directories (original PDFs & rendered page images)
+        deleted_uploads = 0
+        fids_to_delete = sorted(target_fids - other_fids)
+        if u_dir.exists():
+            for fid in fids_to_delete:
+                try:
+                    validate_safe_id(fid, "file_id")
+                except ValueError:
+                    continue
+                up = _safe_child_path(u_dir, fid)
+                if up.exists():
+                    shutil.rmtree(up, ignore_errors=True)
+                    deleted_uploads += 1
+
+        # 7. Clean upload_index.json for deleted file_ids
+        deleted_index_entries = 0
+        if fids_to_delete and idx_path.exists():
+            try:
+                raw_idx = json.loads(idx_path.read_text(encoding="utf-8-sig"))
+                if isinstance(raw_idx, list):
+                    del_fid_set = set(fids_to_delete)
+                    kept_idx = [e for e in raw_idx if str(e.get("file_id") or "") not in del_fid_set]
+                    deleted_index_entries = len(raw_idx) - len(kept_idx)
+                    if deleted_index_entries > 0:
+                        _atomic_write_json(idx_path, kept_idx)
+            except Exception:
+                pass
+
+        # 8. Delete the batch directory (manifest, results, grouping_summary, rejected_suggestions)
+        shutil.rmtree(batch_path, ignore_errors=True)
+        _BATCHES.pop(batch_id, None)
+
+        # 9. Record deletion in grouping audit log
+        try:
+            _append_audit_event(
+                audit_path=a_path,
+                actor="user",
+                operation="delete_batch",
+                voucher_id=batch_id,
+                affected_voucher_ids=sorted(target_vids),
+                before_pages={},
+                after_pages={},
+                details={
+                    "batch_id": batch_id,
+                    "deleted_uploads": deleted_uploads,
+                    "deleted_vouchers": deleted_vouchers,
+                    "deleted_accounting_drafts": deleted_drafts,
+                    "deleted_accounting_prep": deleted_prep,
+                    "deleted_upload_index_entries": deleted_index_entries,
+                },
+            )
+        except Exception:
+            pass
+
+        return {
+            "status": "deleted",
+            "batch_id": batch_id,
+            "deleted": {
+                "uploads": deleted_uploads,
+                "vouchers": deleted_vouchers,
+                "accounting_drafts": deleted_drafts,
+                "accounting_prep": deleted_prep,
+                "upload_index_entries": deleted_index_entries,
+            },
+        }
+
+
+def archive_batch(
+    batch_id: str,
+    *,
+    actor: str = "user",
+    reason: str = "",
+    batches_dir: Optional[Path] = None,
+    audit_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """
+    Safely archive a batch in-place in manifest.json without deleting or moving
+    canonical OCR, accounting_prep, approved XML, or Tally idempotency records.
+    """
+    validate_safe_id(batch_id, "batch_id")
+    b_dir = batches_dir or BATCHES_DIR
+    a_path = audit_path or GROUPING_AUDIT_FILE
+    batch_path = _safe_child_path(b_dir, batch_id)
+    mp = _safe_child_path(batch_path, "manifest.json")
+    if not mp.exists():
+        raise FileNotFoundError(f"Batch not found: {batch_id}")
+
+    with _REVIEW_LOCK:
+        task = _TASKS.get(batch_id)
+        if task is not None and not task.done():
+            raise BatchDeletionError(
+                f"Cannot archive batch '{batch_id}' while extraction is running."
+            )
+        manifest = _BATCHES[batch_id] if batch_id in _BATCHES else json.loads(mp.read_text(encoding="utf-8"))
+        if str(manifest.get("status") or "").lower() == "running":
+            raise BatchDeletionError(
+                f"Cannot archive batch '{batch_id}' while batch status is 'running'."
+            )
+        now_iso = datetime.now(timezone.utc).isoformat()
+        clean_actor = (actor or "user").strip() or "user"
+        clean_reason = (reason or "").strip()
+        manifest["archived"] = True
+        manifest["archived_at"] = now_iso
+        manifest["archived_by"] = clean_actor
+        manifest["archive_reason"] = clean_reason
+        hist = list(manifest.get("archive_history") or [])
+        hist.append({
+            "action": "archived",
+            "timestamp": now_iso,
+            "actor": clean_actor,
+            "reason": clean_reason,
+        })
+        manifest["archive_history"] = hist
+        _atomic_write_json(mp, _public_batch_view(manifest))
+        if batch_id in _BATCHES:
+            _BATCHES[batch_id] = manifest
+
+        try:
+            _append_audit_event(
+                audit_path=a_path,
+                actor=clean_actor,
+                operation="archive_batch",
+                voucher_id=batch_id,
+                affected_voucher_ids=[
+                    str(it.get("voucher_id") or it.get("file_id"))
+                    for it in (manifest.get("items") or [])
+                    if it.get("voucher_id") or it.get("file_id")
+                ],
+                before_pages={},
+                after_pages={},
+                details={"batch_id": batch_id, "reason": clean_reason, "archived_at": now_iso},
+            )
+        except Exception:
+            pass
+
+        return {
+            "status": "archived",
+            "batch_id": batch_id,
+            "archived": True,
+            "archived_at": now_iso,
+            "archived_by": clean_actor,
+            "archive_reason": clean_reason,
+        }
+
+
+def restore_batch(
+    batch_id: str,
+    *,
+    actor: str = "user",
+    reason: str = "",
+    batches_dir: Optional[Path] = None,
+    audit_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """
+    Restore an archived batch to active lists without altering OCR, accounting,
+    COMMITTED status, or Tally idempotency records.
+    """
+    validate_safe_id(batch_id, "batch_id")
+    b_dir = batches_dir or BATCHES_DIR
+    a_path = audit_path or GROUPING_AUDIT_FILE
+    batch_path = _safe_child_path(b_dir, batch_id)
+    mp = _safe_child_path(batch_path, "manifest.json")
+    if not mp.exists():
+        raise FileNotFoundError(f"Batch not found: {batch_id}")
+
+    with _REVIEW_LOCK:
+        manifest = _BATCHES[batch_id] if batch_id in _BATCHES else json.loads(mp.read_text(encoding="utf-8"))
+        now_iso = datetime.now(timezone.utc).isoformat()
+        clean_actor = (actor or "user").strip() or "user"
+        clean_reason = (reason or "").strip()
+        manifest["archived"] = False
+        manifest["restored_at"] = now_iso
+        manifest["restored_by"] = clean_actor
+        hist = list(manifest.get("archive_history") or [])
+        hist.append({
+            "action": "restored",
+            "timestamp": now_iso,
+            "actor": clean_actor,
+            "reason": clean_reason,
+        })
+        manifest["archive_history"] = hist
+        _atomic_write_json(mp, _public_batch_view(manifest))
+        if batch_id in _BATCHES:
+            _BATCHES[batch_id] = manifest
+
+        try:
+            _append_audit_event(
+                audit_path=a_path,
+                actor=clean_actor,
+                operation="restore_batch",
+                voucher_id=batch_id,
+                affected_voucher_ids=[
+                    str(it.get("voucher_id") or it.get("file_id"))
+                    for it in (manifest.get("items") or [])
+                    if it.get("voucher_id") or it.get("file_id")
+                ],
+                before_pages={},
+                after_pages={},
+                details={"batch_id": batch_id, "reason": clean_reason, "restored_at": now_iso},
+            )
+        except Exception:
+            pass
+
+        return {
+            "status": "restored",
+            "batch_id": batch_id,
+            "archived": False,
+            "restored_at": now_iso,
+            "restored_by": clean_actor,
+        }

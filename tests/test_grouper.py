@@ -45,8 +45,8 @@ class TestDuplicateDetectionAndGrouping(unittest.TestCase):
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
         self.groups_dir.mkdir(parents=True, exist_ok=True)
 
-        self.inv_bytes = Path("sample_vouchers/Voucher Pdf - 1 - 10 vouchers and invoice _page-0004.jpg").read_bytes()
-        self.chk_bytes = Path("sample_vouchers/Voucher Pdf - 1 - 10 vouchers and invoice _page-0003.jpg").read_bytes()
+        self.inv_bytes = Path("tests/fixtures/synthetic_invoice.jpg").read_bytes()
+        self.chk_bytes = Path("tests/fixtures/synthetic_checklist.jpg").read_bytes()
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -255,8 +255,8 @@ class TestStep3ApiAndBatchIntegration(unittest.IsolatedAsyncioTestCase):
         for d in (self.uploads_dir, self.batches_dir, self.groups_dir):
             d.mkdir(parents=True, exist_ok=True)
 
-        self.inv_bytes = Path("sample_vouchers/Voucher Pdf - 1 - 10 vouchers and invoice _page-0004.jpg").read_bytes()
-        self.chk_bytes = Path("sample_vouchers/Voucher Pdf - 1 - 10 vouchers and invoice _page-0003.jpg").read_bytes()
+        self.inv_bytes = Path("tests/fixtures/synthetic_invoice.jpg").read_bytes()
+        self.chk_bytes = Path("tests/fixtures/synthetic_checklist.jpg").read_bytes()
 
         self._patches = [
             patch.object(app_mod, "UPLOAD_DIR", self.uploads_dir),

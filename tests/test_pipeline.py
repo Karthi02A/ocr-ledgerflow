@@ -57,7 +57,7 @@ class TestNormalizerAndParsing(unittest.TestCase):
         self.assertEqual(parse_json_output("plain text only"), {"raw_text": "plain text only"})
 
     def test_file_to_page_jpegs_on_sample_image(self):
-        sample = Path("sample_vouchers/Voucher Pdf - 1 - 10 vouchers and invoice _page-0004.jpg")
+        sample = Path("tests/fixtures/synthetic_invoice.jpg")
         self.assertTrue(sample.exists())
         pages = file_to_page_jpegs(sample.read_bytes(), sample.name, max_dim=1200)
         self.assertEqual(len(pages), 1)
@@ -245,7 +245,7 @@ class TestLLMClientAndDemoPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((inp, out), (10, 5))
 
     async def test_run_env_extraction_demo_pipeline(self):
-        sample = Path("sample_vouchers/Voucher Pdf - 1 - 10 vouchers and invoice _page-0004.jpg")
+        sample = Path("tests/fixtures/synthetic_invoice.jpg")
         pages = file_to_page_jpegs(sample.read_bytes(), sample.name, max_dim=1000)
         with patch(
             "engine.general_extractor.get_env_model_config",
@@ -265,7 +265,7 @@ class TestLLMClientAndDemoPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(len(res["extracted"]["fields"]), 0)
 
     async def test_backward_compat_custom_openrouter_and_extractor(self):
-        sample = Path("sample_vouchers/Voucher Pdf - 1 - 10 vouchers and invoice _page-0004.jpg")
+        sample = Path("tests/fixtures/synthetic_invoice.jpg")
         pages = file_to_page_jpegs(sample.read_bytes(), sample.name, max_dim=800)
 
         def handler(request: httpx.Request) -> httpx.Response:

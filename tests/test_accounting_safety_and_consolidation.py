@@ -141,8 +141,8 @@ class TestAccountingSafetyGatesAndConsolidation(unittest.TestCase):
         )
         self._set_require_review(True)
 
-        self.inv_bytes = Path("sample_vouchers/Voucher Pdf - 1 - 10 vouchers and invoice _page-0004.jpg").read_bytes()
-        self.chk_bytes = Path("sample_vouchers/Voucher Pdf - 1 - 10 vouchers and invoice _page-0003.jpg").read_bytes()
+        self.inv_bytes = Path("tests/fixtures/synthetic_invoice.jpg").read_bytes()
+        self.chk_bytes = Path("tests/fixtures/synthetic_checklist.jpg").read_bytes()
 
         self._patches = [
             patch.object(app_mod, "UPLOAD_DIR", self.uploads_dir),

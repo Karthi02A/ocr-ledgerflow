@@ -30,8 +30,8 @@ class TestDashboardPerformanceAndImportCounts(unittest.TestCase):
         for d in (self.uploads_dir, self.batches_dir, self.groups_dir, self.prep_dir):
             d.mkdir(parents=True, exist_ok=True)
 
-        self.inv_bytes = Path("sample_vouchers/Voucher Pdf - 1 - 10 vouchers and invoice _page-0004.jpg").read_bytes()
-        self.chk_bytes = Path("sample_vouchers/Voucher Pdf - 1 - 10 vouchers and invoice _page-0003.jpg").read_bytes()
+        self.inv_bytes = Path("tests/fixtures/synthetic_invoice.jpg").read_bytes()
+        self.chk_bytes = Path("tests/fixtures/synthetic_checklist.jpg").read_bytes()
 
         self._patches = [
             patch.object(app_mod, "UPLOAD_DIR", self.uploads_dir),
@@ -228,6 +228,30 @@ class TestDashboardPerformanceAndImportCounts(unittest.TestCase):
         store_after = json.loads(self.idem_store_path.read_text(encoding="utf-8"))
         self.assertEqual(len(store_after["vouchers"]), 3)
 
+    def test_dashboard_returns_zero_when_no_active_batches_even_with_staged_uploads(self):
+        fid = "f_staged01"
+        (self.uploads_dir / fid).mkdir(parents=True, exist_ok=True)
+        (self.uploads_dir / fid / "page_0.jpg").write_bytes(self.inv_bytes)
+        g = create_voucher_group(
+            label="staged_only.jpg",
+            pages=[{"file_id": fid, "page_idx": 0}],
+            groups_dir=self.groups_dir,
+            upload_dir=self.uploads_dir,
+            audit_path=self.grouping_audit_path,
+        )
+        client = TestClient(app_mod.app)
+        dash = client.get("/api/dashboard").json()
+        self.assertIsNone(dash["selected_batch"])
+        self.assertEqual(dash["metrics"]["total_uploaded_pages"], 0)
+        self.assertEqual(dash["metrics"]["identified_documents"], 0)
+        self.assertEqual(dash["metrics"]["accounting_transactions"], 0)
+
+        # Clearing staged uploads removes the uploaded VoucherGroup and unreferenced upload folder
+        clr = client.post("/api/files/clear-staged", json={"file_ids": [fid]})
+        self.assertEqual(clr.status_code, 200)
+        self.assertFalse((self.groups_dir / f"{g['voucher_id']}.json").exists())
+        self.assertFalse((self.uploads_dir / fid).exists())
+
 
 class TestBatchCrashRecoveryAndRetry(unittest.TestCase):
     def setUp(self) -> None:
@@ -239,7 +263,7 @@ class TestBatchCrashRecoveryAndRetry(unittest.TestCase):
         self.audit_path = self.root / "grouping_audit.jsonl"
         for d in (self.uploads_dir, self.batches_dir, self.groups_dir):
             d.mkdir(parents=True, exist_ok=True)
-        self.img_bytes = Path("sample_vouchers/Voucher Pdf - 1 - 10 vouchers and invoice _page-0003.jpg").read_bytes()
+        self.img_bytes = Path("tests/fixtures/synthetic_checklist.jpg").read_bytes()
 
         self._patches = [
             patch.object(bq_mod, "UPLOAD_DIR", self.uploads_dir),
@@ -400,6 +424,176 @@ class TestBatchCrashRecoveryAndRetry(unittest.TestCase):
         # Original completed result on disk remains untouched
         res0 = json.loads((self.batches_dir / bid / "results" / f"{vids[0]}.json").read_text(encoding="utf-8"))
         self.assertEqual(res0["latency_ms"], 120.0)
+
+    def test_stale_running_batch_with_all_terminal_items_auto_finalizes_and_syncs_grouping(self):
+        fids = ["f_stale001", "f_stale002"]
+        vids = []
+        for idx, fid in enumerate(fids):
+            (self.uploads_dir / fid).mkdir(parents=True, exist_ok=True)
+            (self.uploads_dir / fid / "page_0.jpg").write_bytes(self.img_bytes)
+            g = create_voucher_group(
+                label=f"stale_{idx + 1}.jpg",
+                pages=[{"file_id": fid, "page_idx": 0}],
+                groups_dir=self.groups_dir,
+                upload_dir=self.uploads_dir,
+                audit_path=self.audit_path,
+            )
+            vids.append(g["voucher_id"])
+
+        bid = "b_stale001"
+        res_dir = self.batches_dir / bid / "results"
+        res_dir.mkdir(parents=True, exist_ok=True)
+
+        (res_dir / f"{vids[0]}.json").write_text(
+            json.dumps(
+                {
+                    "file_id": vids[0],
+                    "voucher_id": vids[0],
+                    "latency_ms": 100.0,
+                    "input_tokens": 50,
+                    "output_tokens": 30,
+                    "error": None,
+                    "extracted": {
+                        "document_type": "Tax Invoice",
+                        "fields": [
+                            {"original_label": "Invoice No", "generated_key": "invoice_number", "raw_value": "INV-9001"},
+                            {"original_label": "Seller", "generated_key": "seller_name", "raw_value": "ALPHA SUPPLIES"},
+                            {"original_label": "GSTIN", "generated_key": "gstin", "raw_value": "33AASFA2066J1ZC"},
+                            {"original_label": "Grand Total", "generated_key": "total", "raw_value": "1416.00"},
+                        ],
+                        "tables": [],
+                        "review_required": False,
+                        "raw_ocr": {"raw_text": "TAX INVOICE INV-9001 ALPHA SUPPLIES 33AASFA2066J1ZC 1416.00"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (res_dir / f"{vids[1]}.json").write_text(
+            json.dumps(
+                {
+                    "file_id": vids[1],
+                    "voucher_id": vids[1],
+                    "latency_ms": 90.0,
+                    "input_tokens": 40,
+                    "output_tokens": 25,
+                    "error": None,
+                    "extracted": {
+                        "document_type": "Material Inward Check List",
+                        "fields": [
+                            {"original_label": "Invoice No", "generated_key": "invoice_number", "raw_value": "INV-9001"},
+                            {"original_label": "Supplier", "generated_key": "supplier_name", "raw_value": "ALPHA SUPPLIES"},
+                            {"original_label": "Amount", "generated_key": "amount", "raw_value": "1416.00"},
+                        ],
+                        "tables": [],
+                        "review_required": True,
+                        "raw_ocr": {"raw_text": "MATERIAL INWARD CHECK LIST INV-9001 ALPHA SUPPLIES 1416.00"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        manifest = {
+            "batch_id": bid,
+            "provider": "demo",
+            "model_id": "demo",
+            "status": "running",
+            "total_files": 2,
+            "total_images": 2,
+            "completed_count": None,
+            "error_count": None,
+            "interrupted_count": 0,
+            "avg_latency_ms": 0.0,
+            "total_elapsed_ms": 0.0,
+            "started_at": "2026-01-01T00:00:00+00:00",
+            "finished_at": None,
+            "items": [
+                {
+                    "index": 0,
+                    "file_id": vids[0],
+                    "voucher_id": vids[0],
+                    "pages": [{"file_id": fids[0], "page_idx": 0}],
+                    "filename": "stale_1.jpg",
+                    "relative_path": "stale_1.jpg",
+                    "page_count": 1,
+                    "status": "extracted",
+                },
+                {
+                    "index": 1,
+                    "file_id": vids[1],
+                    "voucher_id": vids[1],
+                    "pages": [{"file_id": fids[1], "page_idx": 0}],
+                    "filename": "stale_2.jpg",
+                    "relative_path": "stale_2.jpg",
+                    "page_count": 1,
+                    "status": "review_required",
+                },
+            ],
+        }
+        (self.batches_dir / bid / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        client = TestClient(app_mod.app)
+        dash = client.get(f"/api/dashboard?batch_id={bid}").json()
+        self.assertEqual(dash["selected_batch"]["status"], "completed")
+        self.assertEqual(dash["metrics"]["accounting_transactions"], 1)
+        self.assertEqual(dash["metrics"]["pending_extraction_reviews"], 1)
+        self.assertEqual(dash["metrics"]["auto_grouped_count"], 1)
+
+        batch_resp = client.get(f"/api/batches/{bid}").json()
+        self.assertEqual(batch_resp["status"], "completed")
+        self.assertTrue(batch_resp.get("auto_grouped_on_complete"))
+        self.assertEqual(len(batch_resp["review_items"]), 1)
+
+    def test_running_batch_with_in_flight_items_is_not_prematurely_finalized_by_get_batch(self):
+        fid = "f_inflight1"
+        (self.uploads_dir / fid).mkdir(parents=True, exist_ok=True)
+        (self.uploads_dir / fid / "page_0.jpg").write_bytes(self.img_bytes)
+        g = create_voucher_group(
+            label="inflight.jpg",
+            pages=[{"file_id": fid, "page_idx": 0}],
+            groups_dir=self.groups_dir,
+            upload_dir=self.uploads_dir,
+            audit_path=self.audit_path,
+        )
+        vid = g["voucher_id"]
+        bid = "b_inflight1"
+        (self.batches_dir / bid).mkdir(parents=True, exist_ok=True)
+        (self.batches_dir / bid / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "batch_id": bid,
+                    "provider": "demo",
+                    "model_id": "demo",
+                    "status": "running",
+                    "total_files": 1,
+                    "total_images": 1,
+                    "completed_count": 0,
+                    "error_count": 0,
+                    "interrupted_count": 0,
+                    "avg_latency_ms": 0.0,
+                    "total_elapsed_ms": 0.0,
+                    "started_at": "2026-01-01T00:00:00+00:00",
+                    "items": [
+                        {
+                            "index": 0,
+                            "file_id": vid,
+                            "voucher_id": vid,
+                            "pages": [{"file_id": fid, "page_idx": 0}],
+                            "filename": "inflight.jpg",
+                            "relative_path": "inflight.jpg",
+                            "page_count": 1,
+                            "status": "queued",
+                        }
+                    ],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        batch_view = bq_mod.get_batch(bid)
+        self.assertIsNotNone(batch_view)
+        self.assertEqual(batch_view["status"], "running")
 
 
 if __name__ == "__main__":

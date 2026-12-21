@@ -246,6 +246,37 @@ def test_9_manual_split_and_merge_after_auto_grouping():
         print("TG9 PASS: Manual split and merge work cleanly after auto-grouping.")
 
 
+def test_10_multipage_invoice_consolidation_preserves_final_page_totals():
+    from engine.transaction_grouping import consolidate_transaction_pages
+
+    checklist = _page_doc("Material Inward Check List", [("Company Name", "RLT"), ("Amount", "16369.00")])
+    inv_p1 = _page_doc(
+        "Tax Invoice",
+        [("Supplier Name", "Gamma Pneumatics"), ("Invoice No.", "INV-100")],
+        tables=[{"headers": None, "rows": [["1", "Part A", "8414", "", "1", "nos", "13813.00", "13813.00"]]}],
+    )
+    inv_p2 = _page_doc(
+        "Tax Invoice",
+        [
+            ("Supplier Name", "Gamma Pneumatics"),
+            ("Invoice No.", "INV-100"),
+            ("Sub-Total", "13872.00"),
+            ("CGST 9%", "1248.48"),
+            ("SGST 9%", "1248.48"),
+            ("Round Off", "0.04"),
+            ("Grand Total", "16369.00"),
+        ],
+        tables=[{"headers": None, "rows": [["2", "Part B", "8414", "", "1", "nos", "59.00", "59.00"]]}],
+    )
+    cons = consolidate_transaction_pages([checklist, inv_p1, inv_p2], document_id="tx_multi")
+    assert len(cons["supporting_documents"]) == 1
+    assert len(cons["tables"]) == 2
+    labels = {f["original_label"] for f in cons["fields"]}
+    assert "Grand Total" in labels
+    assert "Sub-Total" in labels
+    print("TG10 PASS: Multi-page invoice consolidation preserves final-page totals.")
+
+
 if __name__ == "__main__":
     test_1_invoice_plus_inward_checklist()
     test_2_invoice_plus_delivery_note()
@@ -255,4 +286,5 @@ if __name__ == "__main__":
     test_6_conflicting_invoice_numbers_and_identifier_type_isolation()
     test_7_and_8_missing_invoice_number_requires_human_confirmation_and_stale_guard()
     test_9_manual_split_and_merge_after_auto_grouping()
-    print("ALL TRANSACTION GROUPING TESTS (TG1-TG9) PASSED")
+    test_10_multipage_invoice_consolidation_preserves_final_page_totals()
+    print("ALL TRANSACTION GROUPING TESTS (TG1-TG10) PASSED")

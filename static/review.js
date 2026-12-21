@@ -136,15 +136,23 @@ function flattenExtractedDoc(doc) {
   };
 }
 
+function activeReviewItems() {
+  if (!currentBatch) return [];
+  if (Array.isArray(currentBatch.review_items)) return currentBatch.review_items;
+  return (currentBatch.items || []).filter(
+    (it) => !it.consolidated_into && !it.split_into && it.status !== "archived"
+  );
+}
+
 function updateFilterCounts() {
-  const items = currentBatch ? currentBatch.items || [] : [];
+  const items = activeReviewItems();
   $("cntAll").textContent = items.length;
   $("cntNeeds").textContent = items.filter((it) => it.status === "review_required" || it.status === "failed").length;
   $("cntReviewed").textContent = items.filter((it) => it.status === "reviewed" || it.status === "approved").length;
 }
 
 function filteredItems() {
-  const items = currentBatch ? currentBatch.items || [] : [];
+  const items = activeReviewItems();
   if (activeFilter === "review_required") {
     return items.filter((it) => it.status === "review_required" || it.status === "failed");
   }
@@ -605,7 +613,7 @@ async function loadBatch(batchId, preferredDocId = null) {
   $("btnExportBatchCsv").classList.remove("hidden");
   $("btnExportBatchJson").classList.remove("hidden");
 
-  const items = currentBatch.items || [];
+  const items = activeReviewItems();
   let targetDocId = preferredDocId && items.some((it) => it.file_id === preferredDocId) ? preferredDocId : null;
   if (!targetDocId && items.length) {
     const needs = items.find((it) => it.status === "review_required");

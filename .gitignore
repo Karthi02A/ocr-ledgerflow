@@ -15,6 +15,7 @@ __pycache__/
 data/uploads/
 data/batches/
 data/accounting_prep/
+data/reference_datasets/
 data/voucher_groups/
 data/cache/
 data/benchmarks/
@@ -32,3 +33,6 @@ tally_integration_poc/output/*.lock
 .vscode/
 .DS_Store
 Thumbs.db
+
+.uat_tmp/
+data/accounting_drafts/

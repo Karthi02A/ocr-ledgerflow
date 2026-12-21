@@ -210,6 +210,8 @@ input[type="text"], input[type="number"], select {
 .btn-success { background: var(--success); color: #fff; }
 .btn-secondary { background: var(--surface-2); color: var(--text); border-color: var(--border); }
 .btn-secondary:hover:not(:disabled) { border-color: #94a3b8; }
+.btn-danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+.btn-danger:hover:not(:disabled) { background: #b91c1c; border-color: #b91c1c; }
 .btn-sm { padding: 5px 10px; font-size: 12px; }
 
 .badge {

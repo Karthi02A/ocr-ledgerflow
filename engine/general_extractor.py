@@ -186,6 +186,7 @@ def get_env_model_config() -> dict[str, Any]:
         "api_key": api_key,
         "custom_base_url": custom_base_url,
         "batch_concurrency": max(1, int(os.getenv("BATCH_CONCURRENCY", "1"))),
+        "enable_fallback": os.getenv("ENABLE_AI_FALLBACK", "true").strip().lower() not in ("0", "false", "no", "off"),
         "fallback_provider": fb_provider,
         "fallback_model_id": fb_model_id,
         "fallback_api_key": fb_api_key,
@@ -325,7 +326,7 @@ async def run_env_extraction(
     use_cache: bool = True,
     model_override: Optional[dict[str, Any]] = None,
     fallback_override: Optional[dict[str, Any]] = None,
-    enable_fallback: bool = True,
+    enable_fallback: Optional[bool] = None,
 ) -> dict[str, Any]:
     """Run staged template-independent OCR -> Layout -> Mapping -> Normalization -> Accounting pipeline."""
     cfg = dict(get_env_model_config())
@@ -408,8 +409,13 @@ async def run_env_extraction(
             else:
                 escalation_reasons.append("empty_extraction")
 
+        effective_enable_fallback = (
+            bool(enable_fallback)
+            if enable_fallback is not None
+            else (True if fallback_override is not None else cfg.get("enable_fallback", True))
+        )
         has_distinct_fallback = bool(
-            enable_fallback
+            effective_enable_fallback
             and fb_provider
             and fb_model_id
             and (fb_provider != provider or fb_model_id != model_id)

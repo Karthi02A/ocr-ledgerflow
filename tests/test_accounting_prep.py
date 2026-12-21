@@ -439,7 +439,9 @@ class TestAccountingPrepClientCompatibility(unittest.TestCase):
             )
             (res_dir / "f_g1.json").write_text(json.dumps({"file_id": "f_g1", "extracted": doc}), encoding="utf-8")
             with patch.object(app_mod, "BATCHES_DIR", bdir), patch.object(bq_mod, "BATCHES_DIR", bdir), \
-                 patch.object(app_mod, "TALLY_SNAPSHOT_PATH", snap_p), patch.object(app_mod, "TALLY_APPROVED_MAPPINGS_PATH", root / "app.json"):
+                 patch.object(app_mod, "TALLY_SNAPSHOT_PATH", snap_p), patch.object(app_mod, "TALLY_APPROVED_MAPPINGS_PATH", root / "app.json"), \
+                 patch.object(app_mod, "ACCOUNTING_DRAFTS_DIR", root / "drafts"), \
+                 patch.object(app_mod, "_get_tally_settings", return_value={"company_name": "Acme Precision Works Pvt Ltd"}):
                 client = TestClient(app_mod.app)
                 r = client.post(
                     "/api/accounting/prepare",

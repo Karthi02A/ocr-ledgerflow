@@ -17,7 +17,7 @@ class TestBenchmarkScoring(unittest.TestCase):
         self.assertIn("gemini-38-flash", ids)
 
     def test_sample_manifest_is_valid_and_files_exist(self):
-        manifest_path = Path("sample_vouchers/benchmark_manifest.example.json")
+        manifest_path = Path("tests/fixtures/benchmark_manifest.example.json")
         self.assertTrue(manifest_path.exists())
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertGreaterEqual(len(data["models"]), 3)
@@ -144,7 +144,7 @@ class TestBenchmarkRunnerOffline(unittest.IsolatedAsyncioTestCase):
                         "vouchers": [
                             {
                                 "id": "inv_1",
-                                "path": str(Path("sample_vouchers/Voucher Pdf - 1 - 10 vouchers and invoice _page-0004.jpg").resolve()),
+                                "path": str(Path("tests/fixtures/synthetic_invoice.jpg").resolve()),
                                 "critical_fields": {"amount": 600.0, "purchase_entry_date": "2025-09-10"},
                                 "must_be_blank": ["order_no_and_date"],
                             }

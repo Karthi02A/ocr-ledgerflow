@@ -88,6 +88,8 @@ class ProposedAccounting(BaseModel):
     ledger_entries: list[dict[str, Any]] = Field(default_factory=list)
     voucher_date: Optional[str] = None
     alternate_dates: list[str] = Field(default_factory=list)
+    date_candidates: list[dict[str, Any]] = Field(default_factory=list)
+    date_conflict_requires_decision: bool = False
     voucher_number: str = ""
     reference_number: str = ""
     payment_mode: str = ""
@@ -139,10 +141,13 @@ def to_decimal(raw: Any) -> Optional[Decimal]:
     if not s:
         return None
     negative = False
-    if s.startswith("(") and s.endswith(")"):
+    if s.startswith("(-)"):
+        negative = True
+        s = s[3:].strip()
+    elif s.startswith("(") and s.endswith(")"):
         negative = True
         s = s[1:-1].strip()
-    s = re.sub(r"(?i)^(rs\.?|inr|₹)\s*", "", s)
+    s = re.sub(r"(?i)^(rupees|rs\.?|inr|₹)\s*", "", s)
     s = re.sub(r"/-$", "", s).strip()
     s = s.replace(",", "").replace(" ", "")
     if re.fullmatch(r"[+-]?\d+(?:\.\d*)?", s):
@@ -314,7 +319,7 @@ def _detect_tax_type(label: str) -> Optional[str]:
     l = label.lower()
     if "cgst" in l or "central tax" in l:
         return "CGST"
-    if "sgst" in l or "utgst" in l or "state tax" in l:
+    if "sgst" in l or "utgst" in l or "state tax" in l or "state/ut tax" in l or "state ut tax" in l:
         return "SGST"
     if "igst" in l or "integrated tax" in l:
         return "IGST"
@@ -323,7 +328,10 @@ def _detect_tax_type(label: str) -> Optional[str]:
     if "tcs" in l:
         return "TCS"
     if "gst" in l or "tax" in l:
-        if "taxable" in l or "tax id" in l or "gstin" in l or "invoice" in l:
+        if any(
+            ex in l
+            for ex in ("taxable", "tax id", "gstin", "invoice", "total tax", "total gst", "before tax", "tax summary", "tax analysis")
+        ):
             return None
         return "OTHER_TAX"
     return None
@@ -338,6 +346,13 @@ def _extract_rate_pct(text: str) -> Optional[Decimal]:
 
 def _classify_charge_or_discount(label: str) -> Optional[str]:
     l = label.lower()
+    if any(w in l for w in ("delivery note", "delivery challan", "delivery date", "delivery mode", "delivery terms")):
+        return None
+    if re.search(
+        r"\b(state\s*code|code|pin|pincode|zip|gstin|hsn|sac|phone|mobile|date|number|no|id|mode|terms|address)\b",
+        l,
+    ):
+        return None
     if any(w in l for w in ("discount", "rebate", "deduction", "less")):
         return "discount"
     if any(
@@ -363,6 +378,261 @@ def _classify_charge_or_discount(label: str) -> Optional[str]:
     return None
 
 
+def _is_percentage_cell(val: Any) -> bool:
+    s = str(val or "").strip()
+    return bool(s and "%" in s and _extract_rate_pct(s) is not None)
+
+
+def _is_pure_numeric_or_code_cell(val: Any) -> bool:
+    s = str(val or "").strip()
+    if not s:
+        return True
+    if _is_percentage_cell(s):
+        return True
+    if to_decimal(s) is not None:
+        return True
+    return bool(re.fullmatch(r"[A-Za-z0-9\-/]{1,12}", s) and any(ch.isdigit() for ch in s))
+
+
+def _parse_headerless_tax_row(row_vals: list[Any]) -> tuple[Optional[Decimal], list[TaxLine]]:
+    """Extract (taxable_base, tax_lines) from a headerless HSN/GST tax summary row."""
+    pct_indices = [i for i, v in enumerate(row_vals) if _is_percentage_cell(v)]
+    if not pct_indices:
+        return None, []
+
+    first_pct_idx = pct_indices[0]
+    taxable_base: Optional[Decimal] = None
+    for i in range(first_pct_idx - 1, -1, -1):
+        d = to_decimal(row_vals[i])
+        if d is not None:
+            taxable_base = q2(d)
+            break
+
+    pairs: list[tuple[Decimal, Decimal]] = []
+    for idx in pct_indices:
+        rate = _extract_rate_pct(str(row_vals[idx] or ""))
+        if rate is None:
+            continue
+        tax_amt: Optional[Decimal] = None
+        for j in range(idx + 1, len(row_vals)):
+            if _is_percentage_cell(row_vals[j]):
+                break
+            d = to_decimal(row_vals[j])
+            if d is not None:
+                tax_amt = q2(d)
+                break
+        if tax_amt is not None:
+            pairs.append((rate, tax_amt))
+
+    if not pairs:
+        return taxable_base, []
+
+    if len(pairs) == 1:
+        tax_types = ["IGST"]
+    elif len(pairs) == 2:
+        tax_types = ["CGST", "SGST"]
+    else:
+        tax_types = ["CGST", "SGST"] + ["CESS"] * (len(pairs) - 2)
+
+    parsed_taxes = [
+        TaxLine(
+            tax_type=tt,
+            rate_pct=rate,
+            taxable_base=taxable_base,
+            amount=amt,
+        )
+        for tt, (rate, amt) in zip(tax_types, pairs)
+    ]
+    return taxable_base, parsed_taxes
+
+
+def _is_headerless_tax_summary_table(rows: list[Any], headers: list[str]) -> bool:
+    """Detect HSN/GST tax summary tables when OCR omits column headers."""
+    if any(headers):
+        return False
+
+    matched_tax_rows = 0
+    for row in rows:
+        row_vals = list(row.values()) if isinstance(row, dict) else (row if isinstance(row, list) else [])
+        if not row_vals:
+            continue
+        row_text = " ".join(str(v or "") for v in row_vals).strip()
+        row_l = row_text.lower()
+        if not row_text or "total" in row_l:
+            continue
+
+        # Item tables with product/service descriptions contain non-code alphabetic words
+        non_code_text_cells = [
+            str(v or "").strip()
+            for v in row_vals
+            if str(v or "").strip() and not _is_pure_numeric_or_code_cell(v)
+        ]
+        if non_code_text_cells:
+            return False
+
+        taxable_base, parsed_taxes = _parse_headerless_tax_row(row_vals)
+        if taxable_base is None or taxable_base <= Decimal("0.00") or not parsed_taxes:
+            continue
+
+        for tl in parsed_taxes:
+            if tl.rate_pct is None:
+                continue
+            expected_tax = q2(taxable_base * tl.rate_pct / Decimal("100"))
+            tol = max(Decimal("0.50"), q2(expected_tax * Decimal("0.02")))
+            if abs(expected_tax - tl.amount) <= tol:
+                matched_tax_rows += 1
+                break
+
+    return matched_tax_rows > 0
+
+
+def _has_headerless_item_specs(row_vals: list[Any], amt: Optional[Decimal]) -> bool:
+    """Detect numbered/qty-rate item rows (e.g. ['2', 'Service Charge', '', '1', '500.00', ..., '500.00'])."""
+    if amt is None or len(row_vals) < 4:
+        return False
+    first = str(row_vals[0] or "").strip()
+    if not re.fullmatch(r"\d{1,3}", first):
+        return False
+    numeric_vals = [to_decimal(v) for v in row_vals[1:-1]]
+    non_null_nums = [n for n in numeric_vals if n is not None]
+    return len(non_null_nums) >= 2
+
+
+def _effective_charges_for_reconciliation(
+    subtotal_taxable: Decimal,
+    total_charges: Decimal,
+    line_items_sum: Optional[Decimal],
+    tol: Decimal,
+) -> Decimal:
+    """Avoid double-counting charges that are already included inside subtotal_taxable."""
+    if (
+        total_charges > Decimal("0.00")
+        and line_items_sum is not None
+        and abs((line_items_sum + total_charges) - subtotal_taxable) <= tol
+    ):
+        return Decimal("0.00")
+    return total_charges
+
+
+_SUPPORTING_TABLE_ROLES = frozenset({
+    "INWARD_CHECKLIST",
+    "DELIVERY_NOTE",
+    "PURCHASE_ORDER",
+    "OTHER_SUPPORTING_DOCUMENT",
+})
+
+
+def _is_numeric_only_party(val: str) -> bool:
+    """Reject pure numbers/currency amounts (e.g. '1,416.00', '1416/-') as party names."""
+    s = re.sub(r"[\s,₹$€£/-]+", "", str(val or ""))
+    return bool(s) and bool(re.fullmatch(r"\d+(?:\.\d+)?", s))
+
+
+def _table_signature(headers: list[str], rows: list[Any]) -> tuple[Any, ...]:
+    norm_rows: list[tuple[str, ...]] = []
+    for row in rows:
+        if isinstance(row, dict):
+            norm_rows.append(tuple(f"{k}:{str(v or '').strip()}" for k, v in row.items()))
+        elif isinstance(row, list):
+            norm_rows.append(tuple(str(v or "").strip() for v in row))
+    return (tuple(headers), tuple(norm_rows))
+
+
+def _is_negative_round_off_label(label: str, gkey: str = "") -> bool:
+    """Return True when a round-off label explicitly indicates subtraction (e.g. 'Less: Rounded Off (-)')."""
+    lbl_l = (label or "").strip().lower()
+    key_l = (gkey or "").strip().lower()
+    if "(-)" in lbl_l or "(less)" in lbl_l:
+        return True
+    if re.search(r"\bless\b", lbl_l) or key_l.startswith("less_") or "_less_" in key_l:
+        return True
+    return False
+
+
+def _expand_packed_multiline_row(row: Any, headers: list[str], is_tax_table: bool) -> list[Any]:
+    """
+    Unpack a single table row when OCR packed an item line together with trailing
+    GST / Round-Off lines inside newline-delimited description and amount cells.
+    Returns [row] unchanged for normal rows.
+    """
+    if is_tax_table or not isinstance(row, list) or len(row) < 2:
+        return [row]
+
+    amt_idx: Optional[int] = None
+    for i, h in enumerate(headers):
+        if h in ("amount", "net_amount", "line_total", "total", "taxable_value") and i < len(row):
+            amt_idx = i
+            break
+    if amt_idx is None:
+        amt_idx = len(row) - 1
+
+    amt_cell = str(row[amt_idx] or "")
+    if "\n" not in amt_cell:
+        return [row]
+    amt_lines = [ln.strip() for ln in amt_cell.splitlines() if ln.strip() and to_decimal(ln.strip()) is not None]
+    if len(amt_lines) < 2:
+        return [row]
+
+    desc_idx: Optional[int] = None
+    for k in ("description_of_goods", "description", "particulars", "item", "item_name", "service"):
+        if k in headers:
+            idx = headers.index(k)
+            if idx < len(row) and "\n" in str(row[idx] or ""):
+                desc_idx = idx
+                break
+    if desc_idx is None:
+        for i, v in enumerate(row):
+            if i != amt_idx and "\n" in str(v or "") and not _is_pure_numeric_or_code_cell(v):
+                desc_idx = i
+                break
+    if desc_idx is None:
+        return [row]
+
+    desc_lines = [ln.strip() for ln in str(row[desc_idx] or "").splitlines() if ln.strip()]
+    if len(desc_lines) < 2:
+        return [row]
+
+    # Peel trailing tax / round-off lines from the bottom up while keeping >= 1 item line & >= 1 amount line
+    trailing: list[str] = []
+    idx = len(desc_lines) - 1
+    while idx >= 1 and len(amt_lines) - len(trailing) >= 2:
+        ln = desc_lines[idx]
+        ln_l = ln.lower()
+        is_ro = "round" in ln_l and "off" in ln_l
+        is_tax = _detect_tax_type(ln) is not None
+        if is_ro or is_tax:
+            trailing.append(ln)
+            idx -= 1
+        else:
+            break
+
+    if not trailing:
+        return [row]
+
+    trailing.reverse()
+    k = len(trailing)
+    item_desc = "\n".join(desc_lines[: len(desc_lines) - k])
+    item_amt = amt_lines[0] if len(amt_lines) == k + 1 else "\n".join(amt_lines[: len(amt_lines) - k])
+
+    main_row = list(row)
+    main_row[desc_idx] = item_desc
+    main_row[amt_idx] = item_amt
+    # If rate column also packed tax rates after the item rate, keep only the item's first rate line
+    for i, cell in enumerate(main_row):
+        if i not in (desc_idx, amt_idx) and "\n" in str(cell or "") and "%" in str(cell or ""):
+            first_line = next((ln.strip() for ln in str(cell).splitlines() if ln.strip()), "")
+            if first_line:
+                main_row[i] = first_line
+
+    expanded: list[Any] = [main_row]
+    for label_line, sub_amt in zip(trailing, amt_lines[-k:]):
+        syn = [""] * len(row)
+        syn[desc_idx] = label_line
+        syn[amt_idx] = sub_amt
+        expanded.append(syn)
+    return expanded
+
+
 def _parse_tables(
     tables: list[dict[str, Any]],
 ) -> tuple[list[AccountingLineItem], list[TaxLine], list[ChargeOrDiscount], list[ChargeOrDiscount], Optional[Decimal], Optional[Decimal], Optional[Decimal]]:
@@ -373,157 +643,323 @@ def _parse_tables(
     round_off: Optional[Decimal] = None
     table_subtotal: Optional[Decimal] = None
     table_total: Optional[Decimal] = None
+    seen_tax_signatures: set[tuple[Any, ...]] = set()
 
     for tbl in tables:
+        if tbl.get("is_supporting") or str(tbl.get("source_role") or "").strip().upper() in _SUPPORTING_TABLE_ROLES:
+            continue
         headers_raw = [str(h or "").strip() for h in (tbl.get("headers") or [])]
         headers = [to_snake_case(h) for h in headers_raw]
         rows = tbl.get("rows") or []
         tname = str(tbl.get("table_name") or "").lower()
 
-        is_tax_table = "tax" in tname or any("taxable" in h or "central_tax" in h or "cgst" in h or "igst" in h for h in headers)
-
-        for row in rows:
-            if isinstance(row, dict):
-                row_map = {to_snake_case(str(k)): v for k, v in row.items()}
-                row_vals = list(row.values())
-            elif isinstance(row, list):
-                row_map = {headers[i]: row[i] for i in range(min(len(headers), len(row))) if headers[i]}
-                row_vals = row
-            else:
+        is_tax_table = (
+            "tax" in tname
+            or any("taxable" in h or "central_tax" in h or "cgst" in h or "igst" in h for h in headers)
+            or _is_headerless_tax_summary_table(rows, headers)
+        )
+        if is_tax_table:
+            sig = _table_signature(headers, rows)
+            if sig in seen_tax_signatures:
                 continue
+            seen_tax_signatures.add(sig)
+        tax_tbl_base_sum = Decimal("0.00")
 
-            row_text = " ".join(str(v or "") for v in row_vals).strip()
-            row_l = row_text.lower()
-            if not row_text:
-                continue
+        for raw_row in rows:
+            for row in _expand_packed_multiline_row(raw_row, headers, is_tax_table):
+                if isinstance(row, dict):
+                    row_map = {to_snake_case(str(k)): v for k, v in row.items()}
+                    row_vals = list(row.values())
+                elif isinstance(row, list):
+                    row_map = {headers[i]: row[i] for i in range(min(len(headers), len(row))) if headers[i]}
+                    row_vals = row
+                else:
+                    continue
 
-            # Summary row inside a table
-            if "total" in row_l and not is_tax_table:
+                row_text = " ".join(str(v or "") for v in row_vals).strip()
+                row_l = row_text.lower()
+                if not row_text:
+                    continue
+
+                # Summary row inside a table
+                if "total" in row_l and not is_tax_table:
+                    amt = None
+                    for k in ("amount", "total", "total_amount", "net_amount"):
+                        if k in row_map:
+                            amt = to_decimal(row_map[k])
+                            if amt is not None:
+                                break
+                    if amt is None and row_vals:
+                        amt = to_decimal(row_vals[-1])
+                    if amt is not None:
+                        if "sub" in row_l or "taxable" in row_l:
+                            table_subtotal = amt
+                        else:
+                            table_total = amt
+                    continue
+
+                if "round" in row_l and "off" in row_l:
+                    r_amt = to_decimal(row_vals[-1]) if row_vals else None
+                    if r_amt is not None:
+                        if r_amt > Decimal("0.00") and _is_negative_round_off_label(row_text):
+                            r_amt = -r_amt
+                        round_off = (round_off or Decimal("0.00")) + r_amt
+                    continue
+
+                has_item_specs = any(
+                    str(row_map.get(k) or "").strip() != ""
+                    for k in ("hsn", "hsn_sac", "sac", "qty", "quantity", "pcs", "mtrs")
+                ) or any(
+                    str(row_map.get(k) or "").strip() != "" and not _is_percentage_cell(row_map.get(k))
+                    for k in ("rate", "rate_per_qty", "unit_rate")
+                )
+
+                # Tax/Charge/Discount embedded as a line row inside an item table (only when no HSN/Qty/Rate)
+                ttype = _detect_tax_type(row_text) if not has_item_specs else None
+                if ttype and not is_tax_table:
+                    amt = to_decimal(row_map.get("amount") or (row_vals[-1] if row_vals else None))
+                    if amt is not None:
+                        tax_lines.append(
+                            TaxLine(tax_type=ttype, rate_pct=_extract_rate_pct(row_text), amount=q2(amt))
+                        )
+                    continue
+
+                cd_kind = _classify_charge_or_discount(row_text) if not has_item_specs else None
+                if cd_kind and not is_tax_table:
+                    amt = to_decimal(row_map.get("amount") or (row_vals[-1] if row_vals else None))
+                    if not any(headers) and _has_headerless_item_specs(row_vals, amt):
+                        cd_kind = None
+                if cd_kind and not is_tax_table:
+                    amt = to_decimal(row_map.get("amount") or (row_vals[-1] if row_vals else None))
+                    if amt is not None:
+                        desc = str(row_map.get("description_of_goods") or row_map.get("particulars") or row_map.get("description") or row_text).strip()
+                        if cd_kind == "discount":
+                            discounts.append(ChargeOrDiscount(label=desc, amount=q2(abs(amt))))
+                        else:
+                            charges.append(ChargeOrDiscount(label=desc, amount=q2(amt)))
+                    continue
+
+                if is_tax_table:
+                    if "total" in row_l:
+                        tv = to_decimal(row_map.get("taxable_value") or row_map.get("taxable_amount"))
+                        if tv is None and not any(headers):
+                            for cell in row_vals:
+                                if _is_percentage_cell(cell):
+                                    continue
+                                d = to_decimal(cell)
+                                if d is not None:
+                                    tv = q2(d)
+                                    break
+                        if tv is not None and table_subtotal is None:
+                            table_subtotal = tv
+                        continue
+                    if not any(headers):
+                        taxable_base, parsed_taxes = _parse_headerless_tax_row(row_vals)
+                        has_pct = any(_is_percentage_cell(c) for c in row_vals)
+                        if not has_pct and taxable_base is not None and tax_tbl_base_sum > Decimal("0.00") and abs(taxable_base - tax_tbl_base_sum) <= Decimal("0.05"):
+                            continue
+                        if taxable_base is not None:
+                            tax_tbl_base_sum += taxable_base
+                            table_subtotal = (table_subtotal or Decimal("0.00")) + taxable_base
+                        tax_lines.extend(parsed_taxes)
+                        continue
+                    taxable_base = to_decimal(row_map.get("taxable_value") or row_map.get("taxable_amount"))
+                    if taxable_base is not None:
+                        table_subtotal = (table_subtotal or Decimal("0.00")) + taxable_base
+                    # Look for an explicit combined tax-slab rate column (e.g. 'Tax Rate': 'TAX @ 18%'); never treat unit-price 'Rate' as GST %
+                    row_slab_rate: Optional[Decimal] = None
+                    for rh_idx, rhkey in enumerate(headers):
+                        if (
+                            ("tax_rate" in rhkey or "gst_rate" in rhkey or "slab" in rhkey)
+                            or ("rate" in rhkey and not any(t in rhkey for t in ("cgst", "sgst", "igst", "cess")) and _is_percentage_cell(row_vals[rh_idx] if isinstance(row, list) and rh_idx < len(row_vals) else row_map.get(rhkey)))
+                        ):
+                            rcell = row_vals[rh_idx] if isinstance(row, list) and rh_idx < len(row_vals) else row_map.get(rhkey)
+                            row_slab_rate = _extract_rate_pct(str(rcell or "")) or to_decimal(rcell)
+                            if row_slab_rate is not None:
+                                break
+
+                    has_cgst_and_sgst = (
+                        any("cgst" in hk and "rate" not in hk and (to_decimal(row_vals[hi] if isinstance(row, list) and hi < len(row_vals) else row_map.get(hk)) or Decimal("0")) > 0 for hi, hk in enumerate(headers))
+                        and any(("sgst" in hk or "utgst" in hk) and "rate" not in hk and (to_decimal(row_vals[hi] if isinstance(row, list) and hi < len(row_vals) else row_map.get(hk)) or Decimal("0")) > 0 for hi, hk in enumerate(headers))
+                    )
+
+                    # Look for CGST / SGST / IGST / CESS columns in tax summary row
+                    for h_idx, hkey in enumerate(headers):
+                        if "total" in hkey:
+                            continue
+                        cell_v = row_vals[h_idx] if isinstance(row, list) and h_idx < len(row_vals) else row_map.get(hkey)
+                        t_col = _detect_tax_type(hkey.replace("_", " "))
+                        if t_col and "rate" not in hkey and "pct" not in hkey and not _is_percentage_cell(cell_v):
+                            t_amt = to_decimal(cell_v)
+                            if t_amt is not None and t_amt != Decimal("0"):
+                                rate_val = _extract_rate_pct(headers_raw[h_idx] if h_idx < len(headers_raw) else hkey)
+                                if rate_val is None and h_idx > 0:
+                                    prev_h = headers[h_idx - 1]
+                                    prev_raw = headers_raw[h_idx - 1] if h_idx - 1 < len(headers_raw) else prev_h
+                                    if "rate" in prev_h or "pct" in prev_h or "%" in prev_raw:
+                                        prev_cell = row_vals[h_idx - 1] if isinstance(row, list) else row_map.get(prev_h)
+                                        rate_val = _extract_rate_pct(str(prev_cell or "")) or to_decimal(prev_cell)
+                                if rate_val is None and row_slab_rate is not None:
+                                    if t_col in ("CGST", "SGST") and has_cgst_and_sgst:
+                                        rate_val = row_slab_rate / Decimal("2")
+                                    elif t_col == "IGST":
+                                        rate_val = row_slab_rate
+                                tax_lines.append(
+                                    TaxLine(
+                                        tax_type=t_col,
+                                        rate_pct=rate_val,
+                                        taxable_base=q2(taxable_base) if taxable_base is not None else None,
+                                        amount=q2(t_amt),
+                                    )
+                                )
+                    continue
+
+                # Regular product/service line item row
+                desc = ""
+                for k in ("description_of_goods", "description", "particulars", "item", "item_name", "service"):
+                    if row_map.get(k):
+                        desc = str(row_map[k]).strip()
+                        break
+                if not desc and not any(headers):
+                    text_cells = [
+                        str(v or "").strip()
+                        for v in row_vals
+                        if str(v or "").strip() and not _is_pure_numeric_or_code_cell(v)
+                    ]
+                    if text_cells:
+                        desc = " ".join(text_cells)
                 amt = None
-                for k in ("amount", "total", "total_amount", "net_amount"):
-                    if k in row_map:
+                for k in ("amount", "net_amount", "line_total", "total", "taxable_value"):
+                    if row_map.get(k) not in ("", None):
                         amt = to_decimal(row_map[k])
                         if amt is not None:
                             break
                 if amt is None and row_vals:
                     amt = to_decimal(row_vals[-1])
-                if amt is not None:
-                    if "sub" in row_l or "taxable" in row_l:
-                        table_subtotal = amt
-                    else:
-                        table_total = amt
-                continue
-
-            if "round" in row_l and "off" in row_l:
-                r_amt = to_decimal(row_vals[-1]) if row_vals else None
-                if r_amt is not None:
-                    round_off = (round_off or Decimal("0.00")) + r_amt
-                continue
-
-            has_item_specs = any(
-                str(row_map.get(k) or "").strip() != ""
-                for k in ("hsn", "hsn_sac", "sac", "qty", "quantity", "rate", "rate_per_qty", "unit_rate")
-            )
-
-            # Tax/Charge/Discount embedded as a line row inside an item table (only when no HSN/Qty/Rate)
-            ttype = _detect_tax_type(row_text) if not has_item_specs else None
-            if ttype and not is_tax_table:
-                amt = to_decimal(row_map.get("amount") or (row_vals[-1] if row_vals else None))
-                if amt is not None:
-                    tax_lines.append(
-                        TaxLine(tax_type=ttype, rate_pct=_extract_rate_pct(row_text), amount=q2(amt))
+                if desc or amt is not None:
+                    qty = to_decimal(row_map.get("quantity") or row_map.get("qty"))
+                    rate = to_decimal(row_map.get("rate_per_qty") or row_map.get("rate") or row_map.get("unit_rate"))
+                    disc = to_decimal(row_map.get("discount") or row_map.get("disc_amt")) or Decimal("0.00")
+                    hsn = str(row_map.get("hsn_sac") or row_map.get("hsn") or row_map.get("sac") or "").strip()
+                    tax_pct = _extract_rate_pct(str(row_map.get("gst_rate") or row_map.get("tax_rate") or ""))
+                    line_items.append(
+                        AccountingLineItem(
+                            description=desc,
+                            hsn_sac=hsn,
+                            quantity=qty,
+                            unit=str(row_map.get("per") or row_map.get("unit") or "").strip(),
+                            rate=rate,
+                            discount=q2(abs(disc)),
+                            taxable_amount=q2(amt) if amt is not None else None,
+                            tax_rate_pct=tax_pct,
+                            amount=q2(amt) if amt is not None else Decimal("0.00"),
+                        )
                     )
-                continue
-
-            cd_kind = _classify_charge_or_discount(row_text) if not has_item_specs else None
-            if cd_kind and not is_tax_table:
-                amt = to_decimal(row_map.get("amount") or (row_vals[-1] if row_vals else None))
-                if amt is not None:
-                    desc = str(row_map.get("description_of_goods") or row_map.get("particulars") or row_map.get("description") or row_text).strip()
-                    if cd_kind == "discount":
-                        discounts.append(ChargeOrDiscount(label=desc, amount=q2(abs(amt))))
-                    else:
-                        charges.append(ChargeOrDiscount(label=desc, amount=q2(amt)))
-                continue
-
-            if is_tax_table:
-                if "total" in row_l:
-                    tv = to_decimal(row_map.get("taxable_value") or row_map.get("taxable_amount"))
-                    if tv is not None and table_subtotal is None:
-                        table_subtotal = tv
-                    continue
-                taxable_base = to_decimal(row_map.get("taxable_value") or row_map.get("taxable_amount"))
-                if taxable_base is not None:
-                    table_subtotal = (table_subtotal or Decimal("0.00")) + taxable_base
-                # Look for CGST / SGST / IGST / CESS columns in tax summary row
-                for h_idx, hkey in enumerate(headers):
-                    cell_v = row_vals[h_idx] if isinstance(row, list) and h_idx < len(row_vals) else row_map.get(hkey)
-                    t_col = _detect_tax_type(hkey.replace("_", " "))
-                    if t_col and "rate" not in hkey:
-                        t_amt = to_decimal(cell_v)
-                        if t_amt is not None and t_amt != Decimal("0"):
-                            rate_val = _extract_rate_pct(headers_raw[h_idx] if h_idx < len(headers_raw) else hkey)
-                            if rate_val is None and h_idx > 0 and "rate" in headers[h_idx - 1]:
-                                prev_cell = row_vals[h_idx - 1] if isinstance(row, list) else row_map.get(headers[h_idx - 1])
-                                rate_val = _extract_rate_pct(str(prev_cell or "")) or to_decimal(prev_cell)
-                            tax_lines.append(
-                                TaxLine(
-                                    tax_type=t_col,
-                                    rate_pct=rate_val,
-                                    taxable_base=q2(taxable_base) if taxable_base is not None else None,
-                                    amount=q2(t_amt),
-                                )
-                            )
-                continue
-
-            # Regular product/service line item row
-            desc = ""
-            for k in ("description_of_goods", "description", "particulars", "item", "item_name", "service"):
-                if row_map.get(k):
-                    desc = str(row_map[k]).strip()
-                    break
-            amt = None
-            for k in ("amount", "net_amount", "line_total", "total", "taxable_value"):
-                if row_map.get(k) not in ("", None):
-                    amt = to_decimal(row_map[k])
-                    if amt is not None:
-                        break
-            if amt is None and row_vals:
-                amt = to_decimal(row_vals[-1])
-            if desc or amt is not None:
-                qty = to_decimal(row_map.get("quantity") or row_map.get("qty"))
-                rate = to_decimal(row_map.get("rate_per_qty") or row_map.get("rate") or row_map.get("unit_rate"))
-                disc = to_decimal(row_map.get("discount") or row_map.get("disc_amt")) or Decimal("0.00")
-                hsn = str(row_map.get("hsn_sac") or row_map.get("hsn") or row_map.get("sac") or "").strip()
-                tax_pct = _extract_rate_pct(str(row_map.get("gst_rate") or row_map.get("tax_rate") or ""))
-                line_items.append(
-                    AccountingLineItem(
-                        description=desc,
-                        hsn_sac=hsn,
-                        quantity=qty,
-                        unit=str(row_map.get("per") or row_map.get("unit") or "").strip(),
-                        rate=rate,
-                        discount=q2(abs(disc)),
-                        taxable_amount=q2(amt) if amt is not None else None,
-                        tax_rate_pct=tax_pct,
-                        amount=q2(amt) if amt is not None else Decimal("0.00"),
-                    )
-                )
 
     return line_items, tax_lines, charges, discounts, round_off, table_subtotal, table_total
 
 
 def _dedupe_tax_lines(tax_lines: list[TaxLine]) -> list[TaxLine]:
-    """Avoid double-counting identical tax lines extracted from both item table and HSN tax table."""
-    seen: set[tuple[str, Optional[Decimal], Decimal]] = set()
+    """Avoid double-counting identical or summary-duplicated tax lines across tables and fields."""
+    by_key: dict[tuple[str, Decimal], TaxLine] = {}
     kept: list[TaxLine] = []
     for tl in tax_lines:
-        sig = (tl.tax_type, tl.rate_pct, q2(tl.amount))
-        if sig in seen:
+        sig = (tl.tax_type, q2(tl.amount))
+        existing = by_key.get(sig)
+        if existing is not None:
+            # Prefer entry that carries rate_pct / taxable_base metadata
+            if (existing.rate_pct is None and tl.rate_pct is not None) or (
+                existing.taxable_base is None and tl.taxable_base is not None
+            ):
+                idx = kept.index(existing)
+                kept[idx] = tl
+                by_key[sig] = tl
             continue
-        seen.add(sig)
+        by_key[sig] = tl
         kept.append(tl)
-    return kept
+
+    # If a single tax_type has both itemized lines (with taxable_base) and an aggregate summary line equal to their sum, drop the duplicate summary line
+    by_type: dict[str, list[TaxLine]] = {}
+    for tl in kept:
+        by_type.setdefault(tl.tax_type, []).append(tl)
+
+    filtered: list[TaxLine] = []
+    for tl in kept:
+        group = by_type.get(tl.tax_type, [])
+        if len(group) > 1 and tl.taxable_base is None and tl.rate_pct is None:
+            others_sum = q2(sum((o.amount for o in group if o is not tl), Decimal("0.00")))
+            if abs(q2(tl.amount) - others_sum) <= Decimal("0.05"):
+                continue
+        filtered.append(tl)
+    return filtered
+
+
+def _merge_tax_sources(tbl_taxes: list[TaxLine], field_taxes: list[TaxLine]) -> list[TaxLine]:
+    """Combine table-extracted and field-extracted taxes without double-counting matching tax-type totals."""
+    tbl_clean = _dedupe_tax_lines(tbl_taxes)
+    fld_clean = _dedupe_tax_lines(field_taxes)
+    if not tbl_clean:
+        return fld_clean
+    if not fld_clean:
+        return tbl_clean
+
+    tbl_by_type: dict[str, list[TaxLine]] = {}
+    for t in tbl_clean:
+        tbl_by_type.setdefault(t.tax_type, []).append(t)
+    fld_by_type: dict[str, list[TaxLine]] = {}
+    for f in fld_clean:
+        fld_by_type.setdefault(f.tax_type, []).append(f)
+
+    merged: list[TaxLine] = []
+    seen_types: set[str] = set()
+    for ttype in [t.tax_type for t in tbl_clean] + [f.tax_type for f in fld_clean]:
+        if ttype in seen_types:
+            continue
+        seen_types.add(ttype)
+        t_list = tbl_by_type.get(ttype, [])
+        f_list = fld_by_type.get(ttype, [])
+        if t_list and f_list:
+            t_sum = q2(sum((x.amount for x in t_list), Decimal("0.00")))
+            f_sum = q2(sum((x.amount for x in f_list), Decimal("0.00")))
+            if abs(t_sum - f_sum) <= Decimal("0.05"):
+                # Prefer itemized/base-annotated table breakdown when available, else field summary
+                merged.extend(t_list if any(x.taxable_base is not None or x.rate_pct is not None for x in t_list) else f_list)
+                continue
+        merged.extend(t_list)
+        merged.extend(f_list)
+    return merged
+
+
+def _strip_ocr_annotations(val: str) -> str:
+    """Remove bracketed OCR placeholders like [signature present] or [rubber stamp present]."""
+    cleaned = re.sub(r"\[[^\]]*\]", " ", val or "")
+    return re.sub(r"\s+", " ", cleaned).strip(" ,;-")
+
+
+def _normalize_company_for_match(name: str) -> str:
+    """Normalize company/party legal suffixes, punctuation, & spaced acronyms for generic matching."""
+    s = (name or "").lower()
+    s = re.sub(r"\bm\s*/\s*s\.?\b", " ", s)
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    repl = {"pvt": "private", "ltd": "limited", "co": "company"}
+    raw_tokens = [repl.get(t, t) for t in s.split() if t]
+    # Merge consecutive single-letter tokens (e.g. 'r l t' -> 'rlt')
+    merged: list[str] = []
+    i = 0
+    while i < len(raw_tokens):
+        if len(raw_tokens[i]) == 1 and raw_tokens[i].isalpha():
+            j = i
+            letters: list[str] = []
+            while j < len(raw_tokens) and len(raw_tokens[j]) == 1 and raw_tokens[j].isalpha():
+                letters.append(raw_tokens[j])
+                j += 1
+            if len(letters) >= 2:
+                merged.append("".join(letters))
+                i = j
+                continue
+        merged.append(raw_tokens[i])
+        i += 1
+    return " ".join(merged)
 
 
 def _classify_voucher_provisional(
@@ -544,14 +980,17 @@ def _classify_voucher_provisional(
     raw_l = raw_text.lower()
     c_gstin = (client_company_gstin or "").strip().upper()
     c_name = (client_company_name or "").strip().lower()
+    c_norm = _normalize_company_for_match(c_name)
 
     is_buyer = bool(
         (c_gstin and buyer_gstin and c_gstin == buyer_gstin.upper())
         or (c_name and buyer_name and c_name in buyer_name.lower())
+        or (c_norm and buyer_name and c_norm in _normalize_company_for_match(buyer_name))
     )
     is_seller = bool(
         (c_gstin and seller_gstin and c_gstin == seller_gstin.upper())
         or (c_name and seller_name and c_name in seller_name.lower())
+        or (c_norm and seller_name and c_norm in _normalize_company_for_match(seller_name))
     )
     if is_buyer and not is_seller:
         role_hint = "client_is_buyer"
@@ -600,6 +1039,135 @@ def _classify_voucher_provisional(
     return "Unknown", "low", "Voucher type could not be determined without client rules", "unconfirmed_without_client_profile"
 
 
+def _classify_date_role(gkey: str, label: str, section: str, is_supporting_block: bool) -> tuple[str, int]:
+    """Classify a date field into a semantic role and selection priority (lower = higher priority)."""
+    k = gkey.lower()
+    l = label.lower()
+    s = section.lower()
+    if any(w in k for w in ("purchase_entry", "entry_date")) or "purchase entry" in l:
+        return "purchase_entry_date", 2
+    if (
+        is_supporting_block
+        or "check list" in s
+        or "checklist" in s
+        or any(w in k for w in ("inward", "checking", "received", "grn", "prepared"))
+        or any(w in l for w in ("inward", "checking", "received", "prepared"))
+    ):
+        return "inward_checking_date", 4
+    if k in ("invoice_date", "bill_date", "voucher_date") or any(w in l for w in ("invoice date", "bill date", "voucher date")):
+        return "invoice_date", 1
+    if is_supporting_block:
+        return "inward_checking_date", 4
+    return "other_date", 3
+
+
+def _build_supporting_field_counter(snapshot: Optional[dict[str, Any]]) -> dict[tuple[str, str, str], int]:
+    """Count (section, original_label, value) occurrences belonging to supporting_documents."""
+    counts: dict[tuple[str, str, str], int] = {}
+    if not isinstance(snapshot, dict):
+        return counts
+    for sd in snapshot.get("supporting_documents") or []:
+        if not isinstance(sd, dict):
+            continue
+        for fld in sd.get("fields") or []:
+            if not isinstance(fld, dict):
+                continue
+            sig = (
+                str(fld.get("section") or "").strip().lower(),
+                str(fld.get("original_label") or "").strip().lower(),
+                _fld_str(fld),
+            )
+            counts[sig] = counts.get(sig, 0) + 1
+    return counts
+
+
+def _segment_field_blocks(
+    fields: list[dict[str, Any]],
+    snapshot: Optional[dict[str, Any]],
+) -> list[tuple[dict[str, Any], bool]]:
+    """
+    Tag each field with whether it belongs to a supporting/checklist document block.
+    Uses supporting_documents signatures when present, plus generic header/checklist block cues.
+    """
+    sup_counts = _build_supporting_field_counter(snapshot)
+    has_supporting_docs = bool(sup_counts)
+
+    # First pass: split into contiguous blocks whenever source_page changes or a new header/supplier block begins
+    raw_blocks: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    seen_non_header = False
+    prev_page: Any = None
+    _block_start_secs = ("header", "supplier details", "vendor details", "seller details", "invoice header")
+    for fld in fields:
+        sec_l = str(fld.get("section") or "").strip().lower()
+        fld_page = fld.get("source_page")
+        page_changed = fld_page is not None and prev_page is not None and fld_page != prev_page
+        if (page_changed or (sec_l in _block_start_secs and seen_non_header)) and cur:
+            raw_blocks.append(cur)
+            cur = []
+            seen_non_header = False
+        elif sec_l not in _block_start_secs:
+            seen_non_header = True
+        if fld_page is not None:
+            prev_page = fld_page
+        cur.append(fld)
+    if cur:
+        raw_blocks.append(cur)
+
+    tagged: list[tuple[dict[str, Any], bool]] = []
+    remaining_sup = dict(sup_counts)
+    for blk in raw_blocks:
+        # Check if this block is a checklist / inward / supporting block by its own content
+        blk_is_checklist = False
+        for fld in blk:
+            sec_l = str(fld.get("section") or "").strip().lower()
+            gkey = _norm_key(fld)
+            val_l = _fld_str(fld).lower()
+            if "check list" in sec_l or "checklist" in sec_l:
+                blk_is_checklist = True
+                break
+            if gkey in ("document_title", "title") and any(
+                w in val_l for w in ("check list", "checklist", "inward", "delivery note", "challan", "purchase order")
+            ):
+                blk_is_checklist = True
+                break
+
+        # Also check supporting_documents multiset match if available
+        if has_supporting_docs and not blk_is_checklist:
+            matched_sup = 0
+            for fld in blk:
+                sig = (
+                    str(fld.get("section") or "").strip().lower(),
+                    str(fld.get("original_label") or "").strip().lower(),
+                    _fld_str(fld),
+                )
+                if remaining_sup.get(sig, 0) > 0:
+                    matched_sup += 1
+            if matched_sup > 0 and matched_sup >= max(1, len(blk) // 2):
+                blk_is_checklist = True
+                for fld in blk:
+                    sig = (
+                        str(fld.get("section") or "").strip().lower(),
+                        str(fld.get("original_label") or "").strip().lower(),
+                        _fld_str(fld),
+                    )
+                    if remaining_sup.get(sig, 0) > 0:
+                        remaining_sup[sig] -= 1
+        elif has_supporting_docs and blk_is_checklist:
+            for fld in blk:
+                sig = (
+                    str(fld.get("section") or "").strip().lower(),
+                    str(fld.get("original_label") or "").strip().lower(),
+                    _fld_str(fld),
+                )
+                if remaining_sup.get(sig, 0) > 0:
+                    remaining_sup[sig] -= 1
+
+        for fld in blk:
+            tagged.append((fld, blk_is_checklist))
+    return tagged
+
+
 def interpret_and_validate_accounting(
     extracted_doc: Optional[dict[str, Any]],
     *,
@@ -620,18 +1188,20 @@ def interpret_and_validate_accounting(
 
     doc_type, fields, tables, raw_text = _flatten_doc(snapshot)
 
-    dates_found: list[str] = []
+    date_candidates: list[dict[str, Any]] = []
     voucher_number = ""
     reference_number = ""
     payment_mode = ""
     seller_name = ""
     seller_gstin = ""
+    supporting_header_name = ""
     has_explicit_seller_field = False
     buyer_name = ""
     buyer_gstin = ""
     generic_party = ""
     generic_gstin = ""
     amount_in_words = ""
+    amount_in_words_candidates: list[tuple[int, str]] = []
     field_subtotal: Optional[Decimal] = None
     field_total: Optional[Decimal] = None
     field_round_off: Optional[Decimal] = None
@@ -642,22 +1212,38 @@ def interpret_and_validate_accounting(
     warnings: list[str] = []
     escalation_reasons: list[str] = []
 
-    for fld in fields:
+    tagged_fields = _segment_field_blocks(fields, snapshot)
+
+    for fld, is_supporting_block in tagged_fields:
         gkey = _norm_key(fld)
         sec = str(fld.get("section") or "").lower()
+        orig_label = str(fld.get("original_label") or gkey)
         val = _fld_str(fld)
         if not val:
             continue
 
-        if any(w in gkey for w in ("date", "dated")) and "no" not in gkey and "number" not in gkey:
+        if any(w in gkey for w in ("date", "dated")) and "no" not in gkey and "number" not in gkey and "due" not in gkey:
             iso, ok = normalize_date_str(val)
-            if ok and iso and iso not in dates_found:
-                dates_found.append(iso)
+            if ok and iso:
+                sem_role, prio = _classify_date_role(gkey, orig_label, sec, is_supporting_block)
+                # Keep distinct (date, semantic_role) evidence
+                if not any(dc["date"] == iso and dc["semantic_role"] == sem_role for dc in date_candidates):
+                    date_candidates.append({
+                        "date": iso,
+                        "semantic_role": sem_role,
+                        "priority": prio,
+                        "label": orig_label,
+                        "section": str(fld.get("section") or ""),
+                        "source_role": "supporting" if is_supporting_block else "primary",
+                    })
             continue
 
         if gkey in ("invoice_no", "invoice_number", "voucher_no", "voucher_number", "bill_no", "bill_number", "receipt_no"):
-            if not voucher_number:
-                voucher_number = val
+            if not voucher_number or not is_supporting_block:
+                if not voucher_number:
+                    voucher_number = val
+                elif not is_supporting_block:
+                    voucher_number = val
             continue
 
         if any(w in gkey for w in ("reference", "refrence", "cheque_no", "utr", "order_no")):
@@ -670,40 +1256,68 @@ def interpret_and_validate_accounting(
                 payment_mode = val
             continue
 
-        if "amount" in gkey and "word" in gkey:
-            amount_in_words = val
+        if "amount" in gkey and "word" in gkey and "tax" not in gkey:
+            prio = 1 if any(w in gkey for w in ("chargeable", "bill", "total", "grand", "net", "invoice")) else 2
+            amount_in_words_candidates.append((prio, val))
             continue
 
+        is_buyer_sec = any(b in sec for b in ("buyer", "customer", "billing", "billed_to", "consignee", "shipped_to"))
         if "gstin" in gkey:
             g_up = val.upper()
-            if "buyer" in sec or "buyer" in gkey or "bill_to" in sec:
+            if is_buyer_sec or "buyer" in gkey or "customer" in gkey:
                 buyer_gstin = buyer_gstin or g_up
             elif "seller" in sec or "supplier" in sec or "seller" in gkey or "supplier" in gkey:
+                seller_gstin = seller_gstin or g_up
+            elif not is_supporting_block and ("header" in sec or not generic_gstin):
                 seller_gstin = seller_gstin or g_up
             else:
                 generic_gstin = generic_gstin or g_up
             continue
 
-        if any(w in gkey for w in ("party", "paid_to", "received_from", "payee")):
-            if not generic_party:
-                generic_party = val
+        if any(w in gkey for w in ("party", "paid_to", "received_from", "payee")) and not any(
+            ex in gkey for ex in ("contact", "person", "phone", "mobile", "email", "dc_no", "gstin", "address")
+        ):
+            clean_party_val = _strip_ocr_annotations(val)
+            if clean_party_val and not is_buyer_sec and not _is_numeric_only_party(clean_party_val) and not generic_party:
+                generic_party = clean_party_val
+            elif clean_party_val and is_buyer_sec and not _is_numeric_only_party(clean_party_val) and not buyer_name:
+                buyer_name = clean_party_val
             continue
 
-        if any(w in gkey for w in ("supplier", "seller", "vendor", "company_name", "from")) and "ref" not in gkey:
-            if not seller_name:
-                seller_name = val
-            if any(w in gkey for w in ("supplier", "seller", "vendor")):
+        _gkey_tokens = set(gkey.split("_"))
+        _non_name_attr = (
+            bool(_gkey_tokens & {"ref", "reference", "state", "code", "phone", "mobile", "email", "pan", "pin", "pincode", "contact", "person", "bank", "account", "ifsc", "swift", "branch"})
+            or ("address" in _gkey_tokens and "name" not in _gkey_tokens)
+        )
+        if any(w in gkey for w in ("supplier", "seller", "vendor", "company_name", "from")) and not _non_name_attr:
+            is_explicit_seller_key = any(w in gkey for w in ("supplier", "seller", "vendor"))
+            clean_seller_val = _strip_ocr_annotations(val)
+            if clean_seller_val and not _is_numeric_only_party(clean_seller_val):
+                if is_supporting_block and not is_explicit_seller_key:
+                    # Supporting checklist Header company_name is internal receiver, not invoice seller
+                    if not supporting_header_name:
+                        supporting_header_name = clean_seller_val
+                elif not seller_name or (not is_supporting_block and is_explicit_seller_key):
+                    seller_name = clean_seller_val
+            if is_explicit_seller_key:
                 has_explicit_seller_field = True
             continue
 
-        if any(w in gkey for w in ("buyer", "customer", "bill_to")):
-            if not buyer_name:
-                buyer_name = val
+        if (
+            any(w in gkey for w in ("buyer", "customer", "consignee"))
+            or gkey.startswith("bill_to")
+            or gkey.startswith("billed_to")
+        ) and "total" not in gkey and "amount" not in gkey and not _non_name_attr:
+            clean_buyer_val = _strip_ocr_annotations(val)
+            if clean_buyer_val and not _is_numeric_only_party(clean_buyer_val) and not buyer_name:
+                buyer_name = clean_buyer_val
             continue
 
         if "round" in gkey and "off" in gkey:
             d = to_decimal(val)
             if d is not None:
+                if d > Decimal("0.00") and _is_negative_round_off_label(str(fld.get("original_label") or ""), gkey):
+                    d = -d
                 field_round_off = (field_round_off or Decimal("0.00")) + d
             continue
 
@@ -731,13 +1345,25 @@ def interpret_and_validate_accounting(
                 )
             continue
 
-        if any(w in gkey for w in ("taxable_value", "taxable_amount", "subtotal", "sub_total")):
+        if any(w in gkey for w in ("taxable_value", "taxable_amount", "subtotal", "sub_total", "before_tax")):
             d = to_decimal(val)
             if d is not None:
                 field_subtotal = d
             continue
 
-        if gkey in ("total_amount", "total", "grand_total", "net_amount", "invoice_total", "bill_amount"):
+        if gkey in (
+            "total_amount",
+            "total",
+            "grand_total",
+            "net_amount",
+            "invoice_total",
+            "invoice_amount",
+            "bill_amount",
+            "bill_total",
+            "total_invoice_value",
+            "final_amount",
+            "net_payable",
+        ):
             d = to_decimal(val)
             if d is not None:
                 field_total = d
@@ -745,7 +1371,7 @@ def interpret_and_validate_accounting(
 
     line_items, tbl_taxes, tbl_charges, tbl_discounts, tbl_round_off, tbl_subtotal, tbl_total = _parse_tables(tables)
 
-    tax_lines = _dedupe_tax_lines(tbl_taxes + field_taxes)
+    tax_lines = _merge_tax_sources(tbl_taxes, field_taxes)
     charges = tbl_charges + field_charges
     discounts = tbl_discounts + field_discounts
     round_off = q2((tbl_round_off or Decimal("0.00")) + (field_round_off or Decimal("0.00")))
@@ -755,7 +1381,10 @@ def interpret_and_validate_accounting(
     total_discount = q2(sum((d.amount for d in discounts), Decimal("0.00")))
 
     line_items_sum = q2(sum((li.amount for li in line_items), Decimal("0.00"))) if line_items else None
-    subtotal_taxable = tbl_subtotal if tbl_subtotal is not None else (field_subtotal if field_subtotal is not None else line_items_sum)
+    if field_subtotal is not None and line_items_sum is not None and abs(field_subtotal - line_items_sum) <= Decimal("0.50"):
+        subtotal_taxable = field_subtotal
+    else:
+        subtotal_taxable = tbl_subtotal if tbl_subtotal is not None else (field_subtotal if field_subtotal is not None else line_items_sum)
     if subtotal_taxable is not None:
         subtotal_taxable = q2(subtotal_taxable)
 
@@ -771,8 +1400,23 @@ def interpret_and_validate_accounting(
         if not gv.is_structurally_valid:
             errors.append(f"Invalid GSTIN structure ({gv.gstin}): {gv.reason}")
 
-    # Parse amount_in_words and cross-check
+    # Select best amount_in_words candidate: explicit bill/chargeable total over generic 'Amount (in words)'
+    if amount_in_words_candidates:
+        amount_in_words_candidates.sort(key=lambda x: x[0])
+        best_prio = amount_in_words_candidates[0][0]
+        amount_in_words = amount_in_words_candidates[0][1]
+        if total_amount is not None:
+            for prio, cand_val in amount_in_words_candidates:
+                if prio == best_prio:
+                    p_dec = parse_indian_amount_in_words(cand_val)
+                    if p_dec is not None and abs(p_dec - total_amount) <= Decimal("0.01"):
+                        amount_in_words = cand_val
+                        break
+
+    # Parse amount_in_words and cross-check (or recover total_amount when OCR only extracted amount in words)
     words_parsed = parse_indian_amount_in_words(amount_in_words) if amount_in_words else None
+    if total_amount is None and words_parsed is not None:
+        total_amount = q2(words_parsed)
     if amount_in_words and words_parsed is None:
         warnings.append(f"Could not parse amount_in_words: '{amount_in_words}'")
     elif words_parsed is not None and total_amount is not None:
@@ -791,7 +1435,8 @@ def interpret_and_validate_accounting(
         "difference": None,
     }
     if subtotal_taxable is not None and total_amount is not None:
-        expected_total = q2(subtotal_taxable + total_tax + total_charges - total_discount + round_off)
+        effective_charges = _effective_charges_for_reconciliation(subtotal_taxable, total_charges, line_items_sum, tol)
+        expected_total = q2(subtotal_taxable + total_tax + effective_charges - total_discount + round_off)
         diff = q2(abs(expected_total - total_amount))
         reconciliation.update(
             {
@@ -802,7 +1447,7 @@ def interpret_and_validate_accounting(
         )
         if diff > tol:
             errors.append(
-                f"Arithmetic mismatch: subtotal({subtotal_taxable}) + tax({total_tax}) + charges({total_charges}) "
+                f"Arithmetic mismatch: subtotal({subtotal_taxable}) + tax({total_tax}) + charges({effective_charges}) "
                 f"- discount({total_discount}) + round_off({round_off}) = {expected_total}, but total is {total_amount}"
             )
             escalation_reasons.append("arithmetic_reconciliation_mismatch")
@@ -816,12 +1461,54 @@ def interpret_and_validate_accounting(
         errors.append("Missing total_amount")
         escalation_reasons.append("missing_total_amount")
 
-    voucher_date = dates_found[0] if dates_found else None
+    has_inward_supporting = isinstance(snapshot, dict) and any(
+        "inward" in str(sd.get("role") or sd.get("document_type") or "").lower()
+        for sd in (snapshot.get("supporting_documents") or [])
+        if isinstance(sd, dict)
+    )
+    is_client_supporting_header = bool(
+        c_name
+        and supporting_header_name
+        and _normalize_company_for_match(c_name)
+        and _normalize_company_for_match(c_name) in _normalize_company_for_match(supporting_header_name)
+    )
+    if (
+        not seller_name
+        and supporting_header_name
+        and not buyer_name
+        and not has_inward_supporting
+        and not is_client_supporting_header
+    ):
+        seller_name = supporting_header_name
+    if (
+        has_inward_supporting
+        and seller_name
+        and not buyer_name
+        and supporting_header_name
+        and supporting_header_name.strip().lower() != seller_name.strip().lower()
+    ):
+        buyer_name = supporting_header_name
+
+    # Semantic date selection: prefer primary invoice_date over purchase_entry_date over inward_checking_date
+    sorted_dates = sorted(
+        date_candidates,
+        key=lambda dc: (dc["priority"], 0 if dc["source_role"] == "primary" else 1),
+    )
+    distinct_dates: list[str] = []
+    for dc in sorted_dates:
+        if dc["date"] not in distinct_dates:
+            distinct_dates.append(dc["date"])
+
+    voucher_date = distinct_dates[0] if distinct_dates else None
+    date_conflict_requires_decision = len(distinct_dates) > 1
     if voucher_date is None:
         warnings.append("Missing or unparsed voucher_date")
         escalation_reasons.append("missing_voucher_date")
-    elif len(dates_found) > 1:
-        warnings.append(f"Multiple dates detected ({', '.join(dates_found)}); verify governing accounting date")
+    elif date_conflict_requires_decision:
+        desc_parts = [f"{dc['label']} ({dc['date']})" for dc in sorted_dates[:4]]
+        warnings.append(
+            f"Conflicting dates detected ({'; '.join(desc_parts)}); confirm governing accounting date"
+        )
 
     vtype_cand, conf, reason, role_prov = _classify_voucher_provisional(
         doc_type=doc_type,
@@ -861,7 +1548,9 @@ def interpret_and_validate_accounting(
         dr_cr_status="unconfirmed_pending_client_rules",
         ledger_entries=[],
         voucher_date=voucher_date,
-        alternate_dates=dates_found[1:],
+        alternate_dates=distinct_dates[1:],
+        date_candidates=[{k: v for k, v in dc.items() if k != "priority"} for dc in sorted_dates],
+        date_conflict_requires_decision=date_conflict_requires_decision,
         voucher_number=voucher_number,
         reference_number=reference_number,
         payment_mode=payment_mode,
@@ -1035,7 +1724,8 @@ def revalidate_proposed_accounting(
         "difference": None,
     }
     if subtotal_taxable is not None and total_amount is not None:
-        expected_total = q2(subtotal_taxable + total_tax + total_charges - total_discount + round_off)
+        effective_charges = _effective_charges_for_reconciliation(subtotal_taxable, total_charges, line_items_sum, tol)
+        expected_total = q2(subtotal_taxable + total_tax + effective_charges - total_discount + round_off)
         diff = q2(abs(expected_total - total_amount))
         reconciliation.update(
             {
@@ -1046,7 +1736,7 @@ def revalidate_proposed_accounting(
         )
         if diff > tol:
             errors.append(
-                f"Arithmetic mismatch: subtotal({subtotal_taxable}) + tax({total_tax}) + charges({total_charges}) "
+                f"Arithmetic mismatch: subtotal({subtotal_taxable}) + tax({total_tax}) + charges({effective_charges}) "
                 f"- discount({total_discount}) + round_off({round_off}) = {expected_total}, but total is {total_amount}"
             )
         elif diff > Decimal("0.00"):

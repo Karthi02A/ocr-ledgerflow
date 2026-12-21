@@ -1,16 +1,21 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+import json
+import os
 from pathlib import Path
 import re
 import sys
-from typing import Any, Optional
+import threading
+from typing import Any, Callable, Optional
+import uuid
 
 from engine.accounting import (
     interpret_and_validate_accounting,
     q2,
     to_decimal,
+    validate_gstin_structure,
 )
 from engine.transaction_grouping import (
     PRIMARY_ACCOUNTING_ROLES,
@@ -22,14 +27,39 @@ _TALLY_POC_DIR = Path(__file__).resolve().parent.parent / "tally_integration_poc
 if str(_TALLY_POC_DIR) not in sys.path:
     sys.path.insert(0, str(_TALLY_POC_DIR))
 
+from idempotency import (  # noqa: E402
+    build_voucher_xml_with_marker,
+    compute_voucher_uid,
+)
 from ledger_mapper import (  # noqa: E402
     DEFAULT_APPROVED_PATH,
+    GROUP_COMPATIBILITY,
     is_group_compatible,
     load_approved_mappings,
     map_ledger_name,
+    map_stock_item_name,
+    map_unit_name,
     normalize_ledger_name,
     save_approved_mapping,
 )
+from master_sync import DEFAULT_SNAPSHOT_PATH, load_snapshot, sync_masters  # noqa: E402
+from tally_client import build_ledger_create_xml, post_tally_xml  # noqa: E402
+
+MASTER_AUDIT_FILE = Path("data") / "master_audit.jsonl"
+_MASTER_CREATE_LOCK = threading.RLock()
+
+_STATE_CODE_MAP: dict[str, str] = {
+    "01": "Jammu & Kashmir", "02": "Himachal Pradesh", "03": "Punjab", "04": "Chandigarh",
+    "05": "Uttarakhand", "06": "Haryana", "07": "Delhi", "08": "Rajasthan",
+    "09": "Uttar Pradesh", "10": "Bihar", "11": "Sikkim", "12": "Arunachal Pradesh",
+    "13": "Nagaland", "14": "Manipur", "15": "Mizoram", "16": "Tripura",
+    "17": "Meghalaya", "18": "Assam", "19": "West Bengal", "20": "Jharkhand",
+    "21": "Odisha", "22": "Chhattisgarh", "23": "Madhya Pradesh", "24": "Gujarat",
+    "26": "Dadra & Nagar Haveli and Daman & Diu", "27": "Maharashtra", "29": "Karnataka",
+    "30": "Goa", "31": "Lakshadweep", "32": "Kerala", "33": "Tamil Nadu",
+    "34": "Puducherry", "35": "Andaman & Nicobar Islands", "36": "Telangana",
+    "37": "Andhra Pradesh", "38": "Ladakh",
+}
 
 SUPPORTED_VOUCHER_TYPES: tuple[str, ...] = (
     "Purchase",
@@ -43,7 +73,7 @@ SUPPORTED_VOUCHER_TYPES: tuple[str, ...] = (
 )
 _SUPPORTED_VTYPES_BY_LOW: dict[str, str] = {v.lower(): v for v in SUPPORTED_VOUCHER_TYPES}
 _REVIEWED_STATUSES: set[str] = {"reviewed", "approved"}
-_BLOCKING_MATCH_STATUSES: set[str] = {"UNMATCHED", "AMBIGUOUS", "FUZZY_REVIEW", "INCOMPATIBLE_GROUP"}
+_BLOCKING_MATCH_STATUSES: set[str] = {"UNMATCHED", "AMBIGUOUS", "FUZZY_REVIEW", "GSTIN_REVIEW", "INCOMPATIBLE_GROUP"}
 
 _ROUNDING_TOLERANCE = Decimal("0.50")
 
@@ -424,6 +454,39 @@ def _resolve_round_off_ledger(
     return direct
 
 
+def compatible_ledgers_for_role(
+    snapshot: Optional[dict[str, Any]],
+    voucher_type: str,
+    role: str,
+) -> list[str]:
+    """Return sorted/ordered ledger names from snapshot compatible with (voucher_type, role)."""
+    if not snapshot:
+        return []
+    r_low = (role or "").strip().lower()
+    if r_low == "round_off":
+        seen: set[str] = set()
+        out: list[str] = []
+        for sub_role in ("expense_or_purchase", "income_or_sales"):
+            for l in _compatible_ledgers(snapshot, voucher_type, sub_role):
+                name = l["ledger_name"]
+                if name not in seen:
+                    seen.add(name)
+                    out.append(name)
+        return out
+    if r_low in ("party", "settlement", "expense_or_purchase", "income_or_sales", "tax"):
+        return [l["ledger_name"] for l in _compatible_ledgers(snapshot, voucher_type, r_low)]
+    return []
+
+
+def get_compatible_ledgers_by_role(
+    snapshot: Optional[dict[str, Any]],
+    voucher_type: str,
+) -> dict[str, list[str]]:
+    """Build role-filtered ledger lists for Accounting Preparation UI."""
+    roles = ("party", "tax", "settlement", "expense_or_purchase", "income_or_sales", "round_off")
+    return {r: compatible_ledgers_for_role(snapshot, voucher_type, r) for r in roles}
+
+
 def _collect_compatible_counter_options(snapshot: dict[str, Any], voucher_type: str) -> list[str]:
     v_low = (voucher_type or "").strip().lower()
     roles = ["settlement"] if v_low == "contra" else (
@@ -503,6 +566,280 @@ def _extract_narration_from_doc(doc: Any, interp: dict[str, Any]) -> str:
     return notes
 
 
+def _snapshot_max_age() -> tuple[timedelta, str]:
+    mins_raw = (os.getenv("TALLY_SNAPSHOT_MAX_AGE_MINUTES") or "").strip()
+    if mins_raw:
+        try:
+            mins = float(mins_raw)
+            if mins > 0:
+                return timedelta(minutes=mins), f"{mins:g} minute(s)"
+        except ValueError:
+            pass
+    hrs_raw = (os.getenv("TALLY_SNAPSHOT_MAX_AGE_HOURS") or "24").strip()
+    try:
+        hrs = float(hrs_raw)
+        if hrs > 0:
+            return timedelta(hours=hrs), f"{hrs:g} hour(s)"
+    except ValueError:
+        pass
+    return timedelta(hours=24), "24 hour(s)"
+
+
+def validate_tally_snapshot(
+    snapshot: Optional[dict[str, Any]],
+    tally_cfg: Optional[dict[str, Any]] = None,
+    *,
+    now: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """
+    Validate synced Tally master snapshot for presence, active company match,
+    and timestamp freshness (`TALLY_SNAPSHOT_MAX_AGE_MINUTES` / `TALLY_SNAPSHOT_MAX_AGE_HOURS`).
+    """
+    configured_company = str((tally_cfg or {}).get("company_name") or "").strip()
+    if not snapshot or not isinstance(snapshot, dict) or not str(snapshot.get("company_name") or "").strip():
+        return {
+            "valid": False,
+            "is_stale": True,
+            "company_mismatch": False,
+            "snapshot_company": "",
+            "configured_company": configured_company,
+            "synced_at": None,
+            "blocking_errors": [
+                "Tally master snapshot is not synchronized or invalid. Synchronize Tally masters in Settings before confirming."
+            ],
+            "warnings": [],
+        }
+
+    snap_company = str(snapshot.get("company_name") or "").strip()
+    blocking_errors: list[str] = []
+    warnings: list[str] = []
+    company_mismatch = False
+    if configured_company and snap_company.lower() != configured_company.lower():
+        company_mismatch = True
+        blocking_errors.append(
+            f"Tally master snapshot belongs to '{snap_company}', but active Tally company is '{configured_company}'. Re-sync masters in Settings."
+        )
+
+    synced_raw = str(snapshot.get("synced_at") or "").strip()
+    is_stale = False
+    if not synced_raw:
+        is_stale = True
+        warnings.append("Tally master snapshot is missing a sync timestamp ('synced_at'). Re-sync masters in Settings.")
+    else:
+        try:
+            synced_dt = datetime.fromisoformat(synced_raw.replace("Z", "+00:00"))
+            if synced_dt.tzinfo is None:
+                synced_dt = synced_dt.replace(tzinfo=timezone.utc)
+            now_dt = now or datetime.now(timezone.utc)
+            if now_dt.tzinfo is None:
+                now_dt = now_dt.replace(tzinfo=timezone.utc)
+            max_age, label = _snapshot_max_age()
+            age = now_dt - synced_dt
+            if age > max_age:
+                is_stale = True
+                age_hrs = max(0.0, age.total_seconds() / 3600.0)
+                warnings.append(
+                    f"Tally master snapshot for '{snap_company}' is stale (synced {age_hrs:.1f} hour(s) ago, threshold {label}). Re-sync masters in Settings."
+                )
+        except ValueError:
+            is_stale = True
+            warnings.append(f"Tally master snapshot has an invalid 'synced_at' timestamp ('{synced_raw}'). Re-sync masters in Settings.")
+
+    return {
+        "valid": len(blocking_errors) == 0,
+        "is_stale": is_stale,
+        "company_mismatch": company_mismatch,
+        "snapshot_company": snap_company,
+        "configured_company": configured_company,
+        "synced_at": synced_raw or None,
+        "blocking_errors": blocking_errors,
+        "warnings": warnings,
+    }
+
+
+def validate_gst_treatment(
+    *,
+    interp: dict[str, Any],
+    company_gstin: Optional[str],
+    voucher_type: str,
+    tax_lines: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """
+    Validate GSTIN format/state-code and check intra-state (CGST+SGST) vs
+    inter-state (IGST) expectations without inventing tax treatment or ledgers.
+    """
+    comp_raw = str(company_gstin or "").strip().upper()
+    party_raw = _extract_party_gstin(interp, voucher_type).strip().upper()
+    seller_g = str(interp.get("seller_gstin") or "").strip().upper()
+    buyer_g = str(interp.get("buyer_gstin") or "").strip().upper()
+    tax_types = {
+        str(t.get("tax_type") or "").strip().upper()
+        for t in (tax_lines or [])
+        if str(t.get("tax_type") or "").strip()
+    }
+    gst_types = tax_types & {"CGST", "SGST", "IGST", "UTGST"}
+
+    warnings: list[str] = []
+    comp_gv = validate_gstin_structure(comp_raw) if comp_raw else None
+    party_gv = validate_gstin_structure(party_raw) if party_raw else None
+    seller_gv = validate_gstin_structure(seller_g) if seller_g else None
+    buyer_gv = validate_gstin_structure(buyer_g) if buyer_g else None
+
+    if comp_raw and comp_gv and not comp_gv.is_structurally_valid:
+        warnings.append(f"Company GSTIN '{comp_raw}' is malformed ({comp_gv.reason}); cannot determine GST place of supply.")
+    if party_raw and party_gv and not party_gv.is_structurally_valid:
+        warnings.append(f"Supplier/party GSTIN '{party_raw}' is malformed ({party_gv.reason}); cannot determine GST place of supply.")
+
+    comp_ok = bool(comp_gv and comp_gv.is_structurally_valid)
+    party_ok = bool(party_gv and party_gv.is_structurally_valid)
+    seller_ok = bool(seller_gv and seller_gv.is_structurally_valid)
+    buyer_ok = bool(buyer_gv and buyer_gv.is_structurally_valid)
+
+    company_config_missing = not comp_raw
+    gst_evidence_missing = (not seller_g and not buyer_g) or not gst_types
+    gst_evidence_conflict = bool(
+        (comp_raw and comp_gv and not comp_gv.is_structurally_valid)
+        or (party_raw and party_gv and not party_gv.is_structurally_valid)
+    )
+
+    document_supply_evidence = "missing"
+    if seller_ok and buyer_ok:
+        doc_intra = seller_gv.state_code == buyer_gv.state_code
+        if doc_intra:
+            if "IGST" in gst_types or (gst_types and not ({"CGST", "SGST"} <= gst_types)):
+                document_supply_evidence = "conflicting"
+                gst_evidence_conflict = True
+                warnings.append(
+                    f"Document GST evidence conflict: Seller state ({seller_gv.state_code}) matches Buyer state ({buyer_gv.state_code}), "
+                    f"but extracted taxes are {', '.join(sorted(gst_types))}."
+                )
+            elif gst_types:
+                document_supply_evidence = "intra_state"
+        else:
+            if gst_types & {"CGST", "SGST", "UTGST"}:
+                document_supply_evidence = "conflicting"
+                gst_evidence_conflict = True
+                warnings.append(
+                    f"Document GST evidence conflict: Seller state ({seller_gv.state_code}) differs from Buyer state ({buyer_gv.state_code}), "
+                    f"but extracted taxes are {', '.join(sorted(gst_types))}."
+                )
+            elif "IGST" in gst_types:
+                document_supply_evidence = "inter_state"
+
+    if not comp_ok or not party_ok:
+        if gst_types:
+            if company_config_missing:
+                ev_note = (
+                    f" Document evidence shows {document_supply_evidence.replace('_', '-')} GST "
+                    f"(Seller state {seller_gv.state_code}, Buyer state {buyer_gv.state_code}, {', '.join(sorted(gst_types))}), "
+                    f"but full GST validation requires configuring Client Company GSTIN in Settings."
+                    if document_supply_evidence in ("intra_state", "inter_state")
+                    else ""
+                )
+                warnings.append(
+                    f"Client company GSTIN is not configured; cannot verify GST treatment against company identity ({', '.join(sorted(gst_types))}).{ev_note}"
+                )
+            if not party_raw:
+                warnings.append(
+                    f"Missing GST evidence: supplier/party GSTIN not extracted ({', '.join(sorted(gst_types))})."
+                )
+        return {
+            "supply_type": "undetermined",
+            "document_supply_evidence": document_supply_evidence,
+            "company_config_missing": company_config_missing,
+            "gst_evidence_missing": gst_evidence_missing,
+            "gst_evidence_conflict": gst_evidence_conflict,
+            "company_state_code": comp_gv.state_code if comp_ok else "",
+            "party_state_code": party_gv.state_code if party_ok else "",
+            "seller_state_code": seller_gv.state_code if seller_ok else "",
+            "buyer_state_code": buyer_gv.state_code if buyer_ok else "",
+            "tax_types": sorted(gst_types),
+            "warnings": warnings,
+        }
+
+    comp_state = comp_gv.state_code
+    party_state = party_gv.state_code
+    is_intra = comp_state == party_state
+    supply_type = "intra_state" if is_intra else "inter_state"
+
+    if is_intra:
+        if "IGST" in gst_types or (gst_types and not ({"CGST", "SGST"} <= gst_types)):
+            gst_evidence_conflict = True
+            warnings.append(
+                f"Intra-state GST mismatch: Company state ({comp_state}) matches party state ({party_state}); expected CGST + SGST rather than {', '.join(sorted(gst_types))}."
+            )
+    else:
+        if "CGST" in gst_types or "SGST" in gst_types or (gst_types and "IGST" not in gst_types):
+            gst_evidence_conflict = True
+            warnings.append(
+                f"Inter-state GST mismatch: Company state ({comp_state}) differs from party state ({party_state}); expected IGST rather than {', '.join(sorted(gst_types))}."
+            )
+
+    return {
+        "supply_type": supply_type,
+        "document_supply_evidence": document_supply_evidence,
+        "company_config_missing": False,
+        "gst_evidence_missing": gst_evidence_missing,
+        "gst_evidence_conflict": gst_evidence_conflict,
+        "company_state_code": comp_state,
+        "party_state_code": party_state,
+        "seller_state_code": seller_gv.state_code if seller_ok else "",
+        "buyer_state_code": buyer_gv.state_code if buyer_ok else "",
+        "tax_types": sorted(gst_types),
+        "warnings": warnings,
+    }
+
+
+def _extract_party_gstin(interp: dict[str, Any], voucher_type: str) -> str:
+    v_low = (voucher_type or "").strip().lower()
+    seller_g = str(interp.get("seller_gstin") or "").strip()
+    buyer_g = str(interp.get("buyer_gstin") or "").strip()
+    if v_low in ("purchase", "debit note"):
+        return seller_g
+    if v_low in ("sales", "credit note"):
+        return buyer_g
+    return seller_g or buyer_g
+
+
+def _validate_date_decision(
+    date_conflict_requires_decision: bool,
+    date_decision: Optional[dict[str, Any]],
+    submitted_date: Optional[str] = None,
+) -> tuple[bool, Optional[dict[str, Any]], Optional[str]]:
+    """
+    Single shared validation gate for conflicting-date decisions across
+    prepare_accounting_proposal (can_confirm), validate_confirm_submission, and generate_voucher_xml_preview.
+    """
+    norm_decision: Optional[dict[str, Any]] = None
+    if isinstance(date_decision, dict) and date_decision.get("confirmed_date"):
+        c_yyyymmdd = str(date_decision.get("confirmed_date") or "").strip().replace("-", "")
+        if _is_valid_yyyymmdd(c_yyyymmdd):
+            norm_decision = dict(date_decision)
+            norm_decision["confirmed_date_yyyymmdd"] = c_yyyymmdd
+            norm_decision["confirmed_date"] = f"{c_yyyymmdd[0:4]}-{c_yyyymmdd[4:6]}-{c_yyyymmdd[6:8]}"
+
+    if not date_conflict_requires_decision:
+        return True, norm_decision, None
+
+    if not norm_decision:
+        return (
+            False,
+            None,
+            "Conflicting dates detected; accountant must explicitly confirm the governing accounting date before XML preview or confirmation.",
+        )
+
+    if submitted_date is not None:
+        clean_sub = str(submitted_date or "").strip().replace("-", "")
+        if clean_sub != norm_decision["confirmed_date_yyyymmdd"]:
+            return (
+                False,
+                norm_decision,
+                f"Submitted voucher_date ({clean_sub}) does not match confirmed governing date ({norm_decision['confirmed_date_yyyymmdd']}).",
+            )
+
+    return True, norm_decision, None
+
+
 def prepare_accounting_proposal(
     *,
     batch_id: str,
@@ -514,13 +851,15 @@ def prepare_accounting_proposal(
     voucher_type_override: Optional[str] = None,
     party_ledger_override: Optional[str] = None,
     counter_ledger_override: Optional[str] = None,
+    date_decision: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """
     Build a client-independent, Decimal-exact accounting proposal and Tally ledger mapping.
     """
-    comp_name = (snapshot or {}).get("company_name") or tally_cfg.get("company_name") or None
+    comp_name = tally_cfg.get("client_company_name") or (snapshot or {}).get("company_name") or tally_cfg.get("company_name") or None
     comp_gstin = (
-        (snapshot or {}).get("company_gstin")
+        tally_cfg.get("client_company_gstin")
+        or (snapshot or {}).get("company_gstin")
         or (snapshot or {}).get("gstin")
         or tally_cfg.get("company_gstin")
         or None
@@ -543,13 +882,21 @@ def prepare_accounting_proposal(
     )
 
     vtype = voucher_type_override or interp.get("voucher_type_candidate") or "Unknown"
-    party_raw = (
-        party_ledger_override
-        or interp.get("counterparty_name")
-        or interp.get("seller_name")
-        or interp.get("buyer_name")
-        or ""
-    )
+    vtype_low_init = vtype.strip().lower()
+    if party_ledger_override:
+        party_raw = party_ledger_override
+    elif vtype_low_init in ("purchase", "debit note"):
+        party_raw = interp.get("seller_name") or interp.get("counterparty_name") or interp.get("buyer_name") or ""
+    elif vtype_low_init in ("sales", "credit note"):
+        party_raw = interp.get("buyer_name") or interp.get("counterparty_name") or interp.get("seller_name") or ""
+    else:
+        party_raw = (
+            interp.get("counterparty_name")
+            or interp.get("seller_name")
+            or interp.get("buyer_name")
+            or ""
+        )
+    party_gstin = "" if party_ledger_override else _extract_party_gstin(interp, vtype)
 
     ledger_rows: list[dict[str, Any]] = []
     compatible_counter_ledgers: list[str] = []
@@ -605,6 +952,7 @@ def prepare_accounting_proposal(
 
     if snapshot and can_prepare_entries and total_dec is not None and total_dec > Decimal("0.00"):
         compatible_counter_ledgers = _collect_compatible_counter_options(snapshot, vtype)
+        compatible_by_role = get_compatible_ledgers_by_role(snapshot, vtype)
         v_low = vtype.strip().lower()
         bank_hints = _extract_bank_or_cash_hints(doc_for_acc, interp)
 
@@ -620,6 +968,18 @@ def prepare_accounting_proposal(
                 msg = mapping.get("reason") or f"Unresolved ledger ({mapping.get('match_status')})"
                 if msg not in unresolved_warnings:
                     unresolved_warnings.append(msg)
+            eff_role = role_tag or ("party" if is_party else "expense_or_purchase")
+            proposed_master = None
+            if (mapping.get("match_status") or "") == "UNMATCHED" and snapshot:
+                cand_name = (fallback_name or mapping.get("extracted_name") or "").strip()
+                if cand_name:
+                    proposed_master = propose_missing_master(
+                        extracted_name=cand_name,
+                        voucher_type=vtype,
+                        role=eff_role,
+                        snapshot=snapshot,
+                        gstin=party_gstin if is_party else "",
+                    )
             return {
                 "ledger": mapping.get("matched_ledger") or fallback_name,
                 "group": mapping.get("matched_parent_group") or "-",
@@ -628,6 +988,9 @@ def prepare_accounting_proposal(
                 "mapping": mapping,
                 "is_party_ledger": is_party,
                 "role": role_tag,
+                "role_tag": eff_role,
+                "compatible_ledgers": list(compatible_by_role.get(eff_role, [])),
+                "proposed_master": proposed_master,
             }
 
         if v_low == "contra":
@@ -742,8 +1105,7 @@ def prepare_accounting_proposal(
                     ledger_rows.append(_row_from_map(settlement_map, counter_ledger_override or "", total_dec, Decimal("0.00"), role_tag="settlement"))
                     ledger_rows.append(_row_from_map(primary_map, party_raw, Decimal("0.00"), total_dec, is_party=True, role_tag=primary_role))
 
-        else:
-            # Purchase, Debit Note, Sales, Credit Note, Journal, Unknown
+        elif v_low in ("purchase", "debit note", "sales", "credit note", "journal"):
             is_purchase_side = v_low in ("purchase", "debit note", "journal")
             counter_role = "expense_or_purchase" if is_purchase_side else "income_or_sales"
 
@@ -753,6 +1115,7 @@ def prepare_accounting_proposal(
                 voucher_type=vtype,
                 role="party",
                 approved_mappings=approved_mappings,
+                extracted_gstin=party_gstin,
             )
             counter_map = _pick_dynamic_ledger(
                 snapshot=snapshot,
@@ -839,18 +1202,101 @@ def prepare_accounting_proposal(
             dr, cr = (Decimal("0.00"), total_dec) if is_purchase_side else (total_dec, Decimal("0.00"))
             ledger_rows.append(_row_from_map(party_map, party_raw, dr, cr, is_party=True, role_tag="party"))
 
+        else:
+            # Unknown or unsupported voucher type: do NOT guess income_or_sales or party Dr/Cr direction
+            unresolved_warnings.append(
+                "Transaction direction is Unknown: configure Client Company Name / GSTIN in Settings "
+                "(or select a controlled Voucher Type override) before mapping accounting ledgers."
+            )
+
     dr_dec = q2(sum((q2(to_decimal(r["debit"]) or Decimal("0.00")) for r in ledger_rows), Decimal("0.00")))
     cr_dec = q2(sum((q2(to_decimal(r["credit"]) or Decimal("0.00")) for r in ledger_rows), Decimal("0.00")))
     is_balanced = (not arithmetic_blocked) and dr_dec > Decimal("0.00") and abs(dr_dec - cr_dec) <= Decimal("0.01")
 
     proposed_date = str(interp.get("voucher_date") or "").replace("-", "")
+    proposed_governing_date = proposed_date
+
+    # Enrich date candidates with human-readable source document names
+    primary_doc_label = (
+        str((doc_for_acc or {}).get("document_type") or "").strip()
+        or "Primary Invoice"
+    ) if isinstance(doc_for_acc, dict) else "Primary Document"
+    sup_docs = (doc_for_acc.get("supporting_documents") or []) if isinstance(doc_for_acc, dict) else []
+    sup_doc_label = (
+        str(sup_docs[0].get("document_type") or sup_docs[0].get("role") or "Supporting Document").strip()
+        if sup_docs and isinstance(sup_docs[0], dict)
+        else "Supporting Document"
+    )
+    enriched_date_candidates: list[dict[str, Any]] = []
+    for dc in (interp.get("date_candidates") or []):
+        item = dict(dc)
+        if not item.get("source_document"):
+            item["source_document"] = primary_doc_label if item.get("source_role") == "primary" else sup_doc_label
+        enriched_date_candidates.append(item)
+
+    date_conflict = bool(interp.get("date_conflict_requires_decision"))
+    date_ok, norm_decision, date_err = _validate_date_decision(date_conflict, date_decision)
+
+    if date_conflict:
+        if date_ok and norm_decision:
+            governing_date_confirmed = True
+            date_decision_status = "confirmed"
+            proposed_date = norm_decision["confirmed_date_yyyymmdd"]
+            # Remove unresolved-date warning and replace with informational confirmation notice
+            orig_warns = list(interp.get("validation_warnings") or [])
+            filtered_warns = [
+                w for w in orig_warns
+                if not ("conflicting dates detected" in w.lower() and "confirm governing accounting date" in w.lower())
+            ]
+            distinct_iso_dates: list[str] = []
+            for dc in enriched_date_candidates:
+                d_iso = str(dc.get("date") or "").strip()
+                if d_iso and d_iso not in distinct_iso_dates:
+                    distinct_iso_dates.append(d_iso)
+            info_msg = (
+                f"Multiple dates detected ({', '.join(distinct_iso_dates)}); "
+                f"accountant selected governing date {norm_decision['confirmed_date']}."
+            )
+            if info_msg not in filtered_warns:
+                filtered_warns.append(info_msg)
+            interp["validation_warnings"] = filtered_warns
+        else:
+            governing_date_confirmed = False
+            date_decision_status = "pending"
+    else:
+        governing_date_confirmed = True
+        date_decision_status = "not_required"
+        if norm_decision:
+            proposed_date = norm_decision["confirmed_date_yyyymmdd"]
+
+    snap_validation = validate_tally_snapshot(snapshot, tally_cfg)
+    gst_validation = validate_gst_treatment(
+        interp=interp,
+        company_gstin=comp_gstin,
+        voucher_type=vtype,
+        tax_lines=tax_lines,
+    )
+
+    for w in snap_validation.get("warnings") or []:
+        if w not in unresolved_warnings:
+            unresolved_warnings.append(w)
+    for w in gst_validation.get("warnings") or []:
+        if w not in unresolved_warnings:
+            unresolved_warnings.append(w)
+
     blocking_errors: list[str] = list(interp.get("validation_errors") or [])
-    if not snapshot:
-        blocking_errors.append("Tally master snapshot is not synchronized. Sync masters in Settings.")
+    for err in snap_validation.get("blocking_errors") or []:
+        if err not in blocking_errors:
+            blocking_errors.append(err)
     if not vtype or vtype.strip().lower() not in _SUPPORTED_VTYPES_BY_LOW:
-        blocking_errors.append(f"Voucher type '{vtype}' is unsupported or Unknown.")
+        blocking_errors.append(
+            f"Voucher type '{vtype}' is unsupported or Unknown: configure Client Company Name / GSTIN in Settings "
+            "or choose a controlled Voucher Type override."
+        )
     if not _is_valid_yyyymmdd(proposed_date):
         blocking_errors.append("Missing or invalid voucher date (YYYYMMDD required).")
+    if date_conflict and not governing_date_confirmed and date_err:
+        blocking_errors.append(date_err)
     if arithmetic_blocked and not any("arithmetic" in e.lower() for e in blocking_errors):
         blocking_errors.append("Arithmetic mismatch detected; balanced Dr/Cr entries cannot be generated.")
     if not party_raw.strip():
@@ -863,7 +1309,7 @@ def prepare_accounting_proposal(
                 f"Ledger '{r.get('ledger') or m.get('extracted_name') or 'Unknown'}' is {st}: "
                 f"{m.get('reason') or 'human resolution required.'}"
             )
-    if snapshot and not arithmetic_blocked and not is_balanced:
+    if snapshot and not arithmetic_blocked and not is_balanced and vtype.strip().lower() in _SUPPORTED_VTYPES_BY_LOW:
         blocking_errors.append(f"Debit ({float(dr_dec):.2f}) and Credit ({float(cr_dec):.2f}) totals do not balance.")
 
     supporting_summary = []
@@ -878,6 +1324,8 @@ def prepare_accounting_proposal(
     extracted_narration = _extract_narration_from_doc(doc_for_acc, interp)
     fallback_narration = f"{vtype} - {party_raw}".strip() if party_raw else str(vtype or "").strip()
     proposed_narration = extracted_narration or fallback_narration
+    tally_capabilities = get_tally_capabilities(snapshot, vtype, has_tax_lines=bool(tax_lines))
+    stock_item_rows = _map_extracted_line_items(interp, snapshot)
 
     return {
         "batch_id": batch_id,
@@ -885,13 +1333,26 @@ def prepare_accounting_proposal(
         "has_tally_snapshot": snapshot is not None,
         "tally_company": (snapshot or {}).get("company_name") or "",
         "tally_company_gstin": comp_gstin or "",
+        "snapshot_validation": snap_validation,
+        "gst_validation": gst_validation,
+        "tally_capabilities": tally_capabilities,
         "available_ledgers": [l["ledger_name"] for l in (snapshot or {}).get("ledgers", [])],
+        "compatible_ledgers_by_role": get_compatible_ledgers_by_role(snapshot, vtype),
         "compatible_counter_ledgers": compatible_counter_ledgers,
         "selected_counter_ledger": selected_counter_ledger,
-        "available_voucher_types": [v["voucher_type_name"] for v in (snapshot or {}).get("voucher_types", []) if v.get("is_active")],
+        "available_voucher_types": tally_capabilities["active_voucher_types"],
+        "available_stock_items": [si["stock_item_name"] for si in (snapshot or {}).get("stock_items", [])],
+        "available_units": [u["unit_name"] for u in (snapshot or {}).get("units", [])],
+        "stock_item_rows": stock_item_rows,
         "accounting": interp,
         "proposed_voucher_type": vtype,
         "proposed_date": proposed_date,
+        "proposed_governing_date": proposed_governing_date,
+        "date_conflict_requires_decision": date_conflict,
+        "date_decision_status": date_decision_status,
+        "governing_date_confirmed": governing_date_confirmed,
+        "date_decision": norm_decision,
+        "date_candidates": enriched_date_candidates,
         "proposed_party": party_raw,
         "extracted_narration": extracted_narration,
         "proposed_narration": proposed_narration,
@@ -906,7 +1367,118 @@ def prepare_accounting_proposal(
         "is_consolidated": bool(isinstance(doc_for_acc, dict) and doc_for_acc.get("primary_role")),
         "primary_role": doc_for_acc.get("primary_role") if isinstance(doc_for_acc, dict) else None,
         "supporting_documents_summary": supporting_summary,
+        "proposed_missing_masters": [
+            r["proposed_master"] for r in ledger_rows if r.get("proposed_master")
+        ],
     }
+
+
+def get_tally_capabilities(
+    snapshot: Optional[dict[str, Any]],
+    voucher_type: str,
+    *,
+    has_tax_lines: bool = False,
+) -> dict[str, Any]:
+    """Derive Tally-driven capabilities and voucher-type-specific dynamic field metadata from synced masters."""
+    vtypes_raw = (snapshot or {}).get("voucher_types") or []
+    active_vtypes = [
+        str(v.get("voucher_type_name") or "").strip()
+        for v in vtypes_raw
+        if v.get("is_active") and str(v.get("voucher_type_name") or "").strip().lower() in _SUPPORTED_VTYPES_BY_LOW
+    ]
+    if not active_vtypes:
+        active_vtypes = list(SUPPORTED_VOUCHER_TYPES)
+
+    v_low = (voucher_type or "").strip().lower()
+    v_meta = next(
+        (v for v in vtypes_raw if str(v.get("voucher_type_name") or "").strip().lower() == v_low),
+        None,
+    )
+    affects_stock = bool(v_meta.get("affects_stock")) if v_meta else (v_low in ("purchase", "sales", "debit note", "credit note"))
+    stock_items = list((snapshot or {}).get("stock_items") or [])
+    units = list((snapshot or {}).get("units") or [])
+    ledgers = list((snapshot or {}).get("ledgers") or [])
+    ancestors = (snapshot or {}).get("group_ancestors") or {}
+    has_gst_ledgers = any(
+        is_group_compatible(l.get("parent_group", ""), voucher_type or "Purchase", "tax", ancestors)
+        for l in ledgers
+    )
+    has_inventory = len(stock_items) > 0
+    gst_section_enabled = v_low in ("purchase", "sales", "debit note", "credit note") and (has_gst_ledgers or has_tax_lines)
+
+    if v_low in ("purchase", "sales", "debit note", "credit note"):
+        dynamic_fields = [
+            {"key": "voucher_date", "label": "Invoice / Voucher Date (YYYYMMDD)", "required": True},
+            {"key": "reference", "label": "Supplier Invoice / Bill No" if v_low in ("purchase", "debit note") else "Invoice / Reference No", "required": False},
+            {"key": "party_ledger", "label": "Supplier Ledger" if v_low in ("purchase", "debit note") else "Customer / Party Ledger", "required": True},
+            {"key": "counter_ledger", "label": "Purchase / Expense Ledger" if v_low in ("purchase", "debit note") else "Sales / Income Ledger", "required": True},
+            {"key": "gst_section", "label": "GST / Tax Ledgers", "enabled": gst_section_enabled},
+            {"key": "inventory_items", "label": "Stock Items & Units", "enabled": has_inventory and affects_stock},
+        ]
+    elif v_low in ("payment", "receipt"):
+        dynamic_fields = [
+            {"key": "voucher_date", "label": "Voucher Date (YYYYMMDD)", "required": True},
+            {"key": "party_ledger", "label": "Paid To / Expense Ledger" if v_low == "payment" else "Received From / Income Ledger", "required": True},
+            {"key": "counter_ledger", "label": "Bank / Cash Settlement Account", "required": True},
+            {"key": "reference", "label": "Cheque / UTR / Instrument Ref", "required": False},
+        ]
+    elif v_low == "contra":
+        dynamic_fields = [
+            {"key": "voucher_date", "label": "Transfer Date (YYYYMMDD)", "required": True},
+            {"key": "party_ledger", "label": "Source Bank / Cash Account", "required": True},
+            {"key": "counter_ledger", "label": "Destination Bank / Cash Account", "required": True},
+            {"key": "reference", "label": "Cheque / Transfer Ref", "required": False},
+        ]
+    else:
+        dynamic_fields = [
+            {"key": "voucher_date", "label": "Voucher Date (YYYYMMDD)", "required": True},
+            {"key": "party_ledger", "label": "Primary / Debit Ledger", "required": True},
+            {"key": "reference", "label": "Reference No", "required": False},
+        ]
+
+    return {
+        "active_voucher_types": active_vtypes,
+        "has_inventory": has_inventory,
+        "inventory_mode": "inventory" if (has_inventory and affects_stock) else "accounting_only",
+        "has_gst_ledgers": has_gst_ledgers,
+        "gst_enabled": gst_section_enabled,
+        "voucher_affects_stock": affects_stock,
+        "stock_items_count": len(stock_items),
+        "units_count": len(units),
+        "dynamic_fields": dynamic_fields,
+    }
+
+
+def _map_extracted_line_items(
+    interp: dict[str, Any],
+    snapshot: Optional[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Map OCR-extracted line items against synced Tally stock items and units without modifying OCR data."""
+    rows: list[dict[str, Any]] = []
+    for idx, li in enumerate(interp.get("line_items") or [], start=1):
+        if not isinstance(li, dict):
+            continue
+        desc = str(li.get("description") or "").strip()
+        qty = li.get("quantity")
+        unit = str(li.get("unit") or "").strip()
+        rate = li.get("rate")
+        amount = li.get("amount")
+        si_map = map_stock_item_name(desc, snapshot)
+        u_map = map_unit_name(unit, snapshot)
+        rows.append(
+            {
+                "line_no": idx,
+                "description": desc,
+                "hsn": str(li.get("hsn") or "").strip(),
+                "quantity": qty,
+                "unit": unit,
+                "rate": rate,
+                "amount": amount,
+                "stock_item_mapping": si_map,
+                "unit_mapping": u_map,
+            }
+        )
+    return rows
 
 
 def _is_valid_yyyymmdd(date_str: str) -> bool:
@@ -1058,7 +1630,7 @@ def validate_and_save_manual_mapping(
             f"which is not compatible with {clean_vtype} ({clean_role})."
         )
 
-    return save_approved_mapping(
+    entry = save_approved_mapping(
         company_name=str(snapshot["company_name"]),
         extracted_name=clean_ext,
         target_ledger=chosen["ledger_name"],
@@ -1066,6 +1638,349 @@ def validate_and_save_manual_mapping(
         approved_by=(actor or "reviewer").strip() or "reviewer",
         approved_path=approved_path,
     )
+    _append_master_audit(
+        operation="approve_mapping",
+        company_name=str(snapshot["company_name"]),
+        actor=(actor or "reviewer").strip() or "reviewer",
+        details={
+            "extracted_name": clean_ext,
+            "target_ledger": chosen["ledger_name"],
+            "role": effective_save_role,
+            "voucher_type": clean_vtype,
+            "previous_target_ledger": entry.get("previous_target_ledger"),
+        },
+    )
+    return entry
+
+
+def _append_master_audit(
+    *,
+    operation: str,
+    company_name: str,
+    actor: str,
+    details: dict[str, Any],
+    audit_path: Path = MASTER_AUDIT_FILE,
+) -> None:
+    try:
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        ev = {
+            "event_id": f"mevt_{uuid.uuid4().hex[:12]}",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "operation": operation,
+            "company_name": company_name,
+            "actor": actor,
+            "details": details,
+        }
+        with audit_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def compatible_parent_groups_for_role(
+    snapshot: Optional[dict[str, Any]],
+    voucher_type: str,
+    role: str,
+) -> list[str]:
+    """Return synced Tally groups compatible with (voucher_type, role), preserving standard group priority."""
+    if not snapshot:
+        return []
+    groups = snapshot.get("groups") or []
+    ancestors = snapshot.get("group_ancestors") or {}
+    v_low = str(voucher_type or "").strip().lower()
+    r_low = str(role or "party").strip().lower()
+    eff_role = "expense_or_purchase" if r_low == "round_off" else r_low
+    preferred_roots = GROUP_COMPATIBILITY.get((v_low, eff_role), set())
+
+    compat = [
+        str(g.get("group_name") or "").strip()
+        for g in groups
+        if g.get("group_name") and is_group_compatible(str(g["group_name"]), voucher_type, eff_role, ancestors)
+    ]
+    # Sort preferred standard groups first, then alphabetical
+    return sorted(set(compat), key=lambda name: (0 if name in preferred_roots else 1, name.lower()))
+
+
+def propose_missing_master(
+    *,
+    extracted_name: str,
+    voucher_type: str,
+    role: str,
+    snapshot: dict[str, Any],
+    gstin: str = "",
+) -> dict[str, Any]:
+    """Prepare a validated proposed Tally ledger master for an UNMATCHED item (requires human approval)."""
+    clean_name = re.sub(r"\s+", " ", str(extracted_name or "").strip())
+    clean_gstin = re.sub(r"\s+", "", str(gstin or "").strip().upper())
+    compat_groups = compatible_parent_groups_for_role(snapshot, voucher_type, role)
+
+    # Choose default parent group dynamically from compatible groups
+    v_low = str(voucher_type or "").strip().lower()
+    r_low = str(role or "party").strip().lower()
+    default_group = ""
+    group_reason = ""
+    if compat_groups:
+        if r_low == "party" and v_low in ("purchase", "debit note") and "Sundry Creditors" in compat_groups:
+            default_group = "Sundry Creditors"
+            group_reason = f"Deterministic rule: {voucher_type} party maps to 'Sundry Creditors'."
+        elif r_low == "party" and v_low in ("sales", "credit note") and "Sundry Debtors" in compat_groups:
+            default_group = "Sundry Debtors"
+            group_reason = f"Deterministic rule: {voucher_type} party maps to 'Sundry Debtors'."
+        elif r_low == "expense_or_purchase" and "Purchase Accounts" in compat_groups and v_low in ("purchase", "debit note"):
+            default_group = "Purchase Accounts"
+            group_reason = f"Deterministic rule: {voucher_type} counter ledger maps to 'Purchase Accounts'."
+        elif r_low == "income_or_sales" and "Sales Accounts" in compat_groups and v_low in ("sales", "credit note"):
+            default_group = "Sales Accounts"
+            group_reason = f"Deterministic rule: {voucher_type} counter ledger maps to 'Sales Accounts'."
+        elif r_low == "tax" and "Duties & Taxes" in compat_groups:
+            default_group = "Duties & Taxes"
+            group_reason = "Deterministic rule: GST/tax ledger maps to 'Duties & Taxes'."
+        else:
+            default_group = compat_groups[0]
+            group_reason = f"Selected first compatible group alphabetically ('{default_group}') from {len(compat_groups)} compatible group(s); verify before creation."
+
+    state = ""
+    gstin_valid = False
+    if clean_gstin:
+        gv = validate_gstin_structure(clean_gstin)
+        gstin_valid = gv.is_structurally_valid
+        if gstin_valid and gv.state_code:
+            state = _STATE_CODE_MAP.get(gv.state_code, "")
+
+    return {
+        "ledger_name": clean_name,
+        "role": r_low,
+        "voucher_type": voucher_type,
+        "recommended_parent_group": default_group,
+        "parent_group_reason": group_reason,
+        "compatible_parent_groups": compat_groups,
+        "gstin": clean_gstin if gstin_valid else "",
+        "raw_gstin": clean_gstin,
+        "gstin_valid": gstin_valid,
+        "state": state,
+        "is_billwise_on": r_low == "party" and default_group in ("Sundry Creditors", "Sundry Debtors"),
+        "requires_user_approval": True,
+    }
+
+
+def create_tally_ledger(
+    *,
+    snapshot: Optional[dict[str, Any]],
+    tally_cfg: dict[str, Any],
+    ledger_name: str,
+    parent_group: str,
+    voucher_type: str,
+    role: str = "party",
+    gstin: str = "",
+    state: str = "",
+    is_billwise_on: Optional[bool] = None,
+    gst_duty_head: str = "",
+    approved_by_user: bool = False,
+    actor: str = "reviewer",
+    snapshot_path: Path = DEFAULT_SNAPSHOT_PATH,
+    audit_path: Path = MASTER_AUDIT_FILE,
+    post_fn: Optional[Callable[[str], dict[str, Any]]] = None,
+    sync_fn: Optional[Callable[..., dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """
+    Validate, prevent duplicates, create a ledger master in TallyPrime after explicit user
+    approval, re-sync Tally masters, and verify the new ledger exists in the refreshed snapshot.
+    """
+    if not approved_by_user:
+        raise ValueError("Explicit user approval is required before creating a ledger in Tally.")
+
+    with _MASTER_CREATE_LOCK:
+        # Refresh snapshot from disk inside lock to prevent concurrent duplicate creations
+        if snapshot_path.exists():
+            disk_snap = load_snapshot(snapshot_path)
+            if disk_snap and disk_snap.get("company_name"):
+                snapshot = disk_snap
+
+        snap_val = validate_tally_snapshot(snapshot, tally_cfg)
+        if not snap_val["valid"] or not snapshot:
+            raise ValueError(
+                (snap_val.get("blocking_errors") or ["Valid synchronized Tally master snapshot is required."])[0]
+            )
+
+        company_name = str(snapshot["company_name"]).strip()
+        clean_name = re.sub(r"\s+", " ", str(ledger_name or "").strip())
+        clean_group = str(parent_group or "").strip()
+        clean_vtype = _SUPPORTED_VTYPES_BY_LOW.get(str(voucher_type or "").strip().lower())
+        clean_role = str(role or "party").strip().lower()
+        clean_gstin = re.sub(r"\s+", "", str(gstin or "").strip().upper())
+        clean_state = str(state or "").strip()
+
+        if not clean_name:
+            raise ValueError("Ledger name is required.")
+        if not clean_group:
+            raise ValueError("Parent group is required.")
+        if not clean_vtype:
+            raise ValueError(f"Unsupported or Unknown voucher type '{voucher_type}'.")
+
+        groups = snapshot.get("groups") or []
+        if not any(str(g.get("group_name") or "").strip() == clean_group for g in groups):
+            raise ValueError(f"Parent group '{clean_group}' does not exist in synced Tally company '{company_name}'.")
+        ancestors = snapshot.get("group_ancestors") or {}
+        eff_role = "expense_or_purchase" if clean_role == "round_off" else clean_role
+        if not is_group_compatible(clean_group, clean_vtype, eff_role, ancestors):
+            raise ValueError(
+                f"Parent group '{clean_group}' is not compatible with {clean_vtype} ({clean_role})."
+            )
+
+        if clean_gstin:
+            gv = validate_gstin_structure(clean_gstin)
+            if not gv.is_structurally_valid:
+                raise ValueError(f"Invalid GSTIN '{clean_gstin}': {gv.reason}")
+            if not clean_state and gv.state_code:
+                clean_state = _STATE_CODE_MAP.get(gv.state_code, "")
+
+        # Duplicate prevention (name globally; GSTIN within compatible group/role)
+        norm_new = normalize_ledger_name(clean_name)
+        gstin_warnings: list[str] = []
+        for existing in snapshot.get("ledgers") or []:
+            ex_name = str(existing.get("ledger_name") or "").strip()
+            ex_group = str(existing.get("parent_group") or "").strip()
+            ex_gstin = re.sub(r"\s+", "", str(existing.get("gstin") or "").strip().upper())
+            if ex_name.lower() == clean_name.lower() or (norm_new and normalize_ledger_name(ex_name) == norm_new):
+                raise ValueError(
+                    f"Duplicate ledger prevented: '{ex_name}' already exists in Tally company '{company_name}'."
+                )
+            if clean_gstin and ex_gstin and ex_gstin == clean_gstin:
+                if is_group_compatible(ex_group, clean_vtype, eff_role, ancestors):
+                    raise ValueError(
+                        f"Duplicate GSTIN prevented: '{ex_name}' ({ex_group}) already uses GSTIN '{clean_gstin}'."
+                    )
+                gstin_warnings.append(
+                    f"Note: existing ledger '{ex_name}' ({ex_group}) also uses GSTIN '{clean_gstin}'."
+                )
+
+        billwise = (
+            bool(is_billwise_on)
+            if is_billwise_on is not None
+            else (clean_role == "party" and clean_group in ("Sundry Creditors", "Sundry Debtors"))
+        )
+        xml_payload = build_ledger_create_xml(
+            company_name=company_name,
+            ledger_name=clean_name,
+            parent_group=clean_group,
+            gstin=clean_gstin,
+            state=clean_state,
+            is_billwise_on=billwise,
+            gst_duty_head=gst_duty_head,
+        )
+
+        host = str(tally_cfg.get("host") or "localhost").strip()
+        port = int(tally_cfg.get("port") or 9100)
+        t_url = f"http://{host}:{port}"
+        effective_post = post_fn or (lambda xp: post_tally_xml(xp, url=t_url))
+        effective_sync = sync_fn or (
+            lambda **kw: sync_masters(
+                company_name=company_name,
+                snapshot_path=snapshot_path,
+                post_fn=effective_post,
+            )
+        )
+        tally_res = effective_post(xml_payload)
+
+        created_ok = bool(tally_res.get("ok"))
+        root = tally_res.get("root")
+        if created_ok and root is not None:
+            cr_el = root.find(".//CREATED")
+            if cr_el is not None and (cr_el.text or "").strip().isdigit():
+                created_ok = int(cr_el.text.strip()) >= 1 or created_ok
+
+        err_low = str(tally_res.get("error") or "").lower()
+        is_timeout = not created_ok and ("timeout" in err_low or "timed out" in err_low)
+        if is_timeout:
+            # Timeout after potentially successful creation: sync & check if ledger was actually created
+            sync_res_t = effective_sync(company_name=company_name, snapshot_path=snapshot_path, post_fn=effective_post)
+            snap_t = sync_res_t.get("snapshot") if sync_res_t.get("ok") else snapshot
+            found_after_timeout = bool(
+                sync_res_t.get("ok")
+                and snap_t
+                and any(str(l.get("ledger_name") or "").strip().lower() == clean_name.lower() for l in (snap_t.get("ledgers") or []))
+            )
+            if found_after_timeout:
+                _append_master_audit(
+                    operation="create_ledger_recovered_after_timeout",
+                    company_name=company_name,
+                    actor=actor,
+                    details={"ledger_name": clean_name, "parent_group": clean_group, "gstin": clean_gstin},
+                    audit_path=audit_path,
+                )
+                return {
+                    "ok": True,
+                    "created": True,
+                    "sync_ok": True,
+                    "verified_in_snapshot": True,
+                    "recovered_after_timeout": True,
+                    "ledger_name": clean_name,
+                    "parent_group": clean_group,
+                    "gstin": clean_gstin,
+                    "state": clean_state,
+                    "warnings": gstin_warnings,
+                    "error": None,
+                    "snapshot": snap_t,
+                }
+
+        if not created_ok:
+            err_msg = tally_res.get("error") or "TallyPrime rejected ledger creation."
+            _append_master_audit(
+                operation="create_ledger_failed",
+                company_name=company_name,
+                actor=actor,
+                details={"ledger_name": clean_name, "parent_group": clean_group, "gstin": clean_gstin, "error": err_msg},
+                audit_path=audit_path,
+            )
+            return {
+                "ok": False,
+                "created": False,
+                "verified_in_snapshot": False,
+                "ledger_name": clean_name,
+                "parent_group": clean_group,
+                "error": err_msg,
+                "snapshot": snapshot,
+            }
+
+        sync_res = effective_sync(company_name=company_name, snapshot_path=snapshot_path, post_fn=effective_post)
+        refreshed_snap = sync_res.get("snapshot") if sync_res.get("ok") else snapshot
+        verified = bool(
+            sync_res.get("ok")
+            and refreshed_snap
+            and any(
+                str(l.get("ledger_name") or "").strip().lower() == clean_name.lower()
+                for l in (refreshed_snap.get("ledgers") or [])
+            )
+        )
+
+        _append_master_audit(
+            operation="create_ledger",
+            company_name=company_name,
+            actor=actor,
+            details={
+                "ledger_name": clean_name,
+                "parent_group": clean_group,
+                "gstin": clean_gstin,
+                "state": clean_state,
+                "sync_ok": bool(sync_res.get("ok")),
+                "verified_in_snapshot": verified,
+            },
+            audit_path=audit_path,
+        )
+
+        return {
+            "ok": verified,
+            "created": True,
+            "sync_ok": bool(sync_res.get("ok")),
+            "verified_in_snapshot": verified,
+            "ledger_name": clean_name,
+            "parent_group": clean_group,
+            "gstin": clean_gstin,
+            "state": clean_state,
+            "warnings": gstin_warnings,
+            "error": None if verified else (sync_res.get("error") or "Created in Tally but not yet verified in refreshed snapshot."),
+            "snapshot": refreshed_snap,
+        }
 
 
 def _allowed_roles_for_confirm_entry(voucher_type: str, is_party: bool, side: str) -> tuple[str, ...]:
@@ -1114,6 +2029,7 @@ def validate_confirm_submission(
     save_alias_role: str = "party",
     approved_aliases: Optional[list[dict[str, Any]]] = None,
     actor: str = "reviewer",
+    date_decision: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """
     Authoritative backend safety validation executed before saving a Tally-ready voucher.
@@ -1138,8 +2054,9 @@ def validate_confirm_submission(
     if not v_canon:
         raise ValueError(f"Unsupported or Unknown voucher type '{voucher_type}'. Select a valid accounting voucher type.")
 
-    if not snapshot or not snapshot.get("company_name"):
-        raise ValueError("Tally master snapshot is not synchronized. Synchronize Tally masters in Settings before confirming.")
+    snap_validation = validate_tally_snapshot(snapshot, tally_cfg)
+    if not snap_validation["valid"]:
+        raise ValueError(snap_validation["blocking_errors"][0])
 
     vtypes_in_snap = snapshot.get("voucher_types") or []
     if vtypes_in_snap:
@@ -1222,7 +2139,17 @@ def validate_confirm_submission(
         tally_cfg=tally_cfg,
         approved_mappings=approved_mappings,
         voucher_type_override=v_canon,
+        date_decision=date_decision,
     )
+
+    if baseline.get("date_conflict_requires_decision"):
+        d_ok, _, d_err = _validate_date_decision(
+            True,
+            baseline.get("date_decision"),
+            submitted_date=clean_date,
+        )
+        if not d_ok and d_err:
+            raise ValueError(d_err)
 
     # Gate 7: Document arithmetic & validation error checks
     interp_errs = list((baseline.get("accounting") or {}).get("validation_errors") or [])
@@ -1254,7 +2181,7 @@ def validate_confirm_submission(
     if baseline_party_rows:
         bp_map = baseline_party_rows[0].get("mapping") or {}
         bp_status = bp_map.get("match_status")
-        if bp_status in ("FUZZY_REVIEW", "AMBIGUOUS", "UNMATCHED", "INCOMPATIBLE_GROUP") and bp_map.get("extracted_name"):
+        if bp_status in ("FUZZY_REVIEW", "GSTIN_REVIEW", "AMBIGUOUS", "UNMATCHED", "INCOMPATIBLE_GROUP") and bp_map.get("extracted_name"):
             explicit_party_ok = any(
                 normalize_ledger_name(al["extracted_name"]) == normalize_ledger_name(bp_map["extracted_name"])
                 for al in aliases_to_save
@@ -1307,7 +2234,7 @@ def validate_confirm_submission(
             bm = base_rows[idx].get("mapping") or {}
             bm_ext = str(bm.get("extracted_name") or "").strip()
             bm_status = bm.get("match_status")
-            if bm_ext and bm_status == "FUZZY_REVIEW" and bm.get("matched_ledger") == lname:
+            if bm_ext and bm_status in ("FUZZY_REVIEW", "GSTIN_REVIEW") and bm.get("matched_ledger") == lname:
                 already_saved_alias = any(
                     normalize_ledger_name(al["extracted_name"]) == normalize_ledger_name(bm_ext)
                     for al in aliases_to_save
@@ -1323,4 +2250,133 @@ def validate_confirm_submission(
         "party_ledger": party_matched["matched_ledger"] or clean_party,
         "debit_total": float(dr_dec),
         "credit_total": float(cr_dec),
+        "date_decision": baseline.get("date_decision"),
+        "original_date_candidates": baseline.get("date_candidates") or [],
+    }
+
+
+def check_tally_date_compatibility(
+    voucher_date: str,
+    tally_cfg: Optional[dict[str, Any]],
+    snapshot: Optional[dict[str, Any]],
+) -> Optional[str]:
+    """
+    Generic pre-import check for Tally company period (starting_from/books_from)
+    and Tally Educational Mode day-of-month restriction (1st, 2nd, 31st).
+    """
+    clean_date = str(voucher_date or "").strip().replace("-", "")
+    if not _is_valid_yyyymmdd(clean_date):
+        return f"Invalid or missing voucher_date '{voucher_date}' (YYYYMMDD required)."
+    start_raw = str((snapshot or {}).get("books_from") or (snapshot or {}).get("starting_from") or "").strip().replace("-", "")
+    if _is_valid_yyyymmdd(start_raw) and clean_date < start_raw:
+        comp = (snapshot or {}).get("company_name") or (tally_cfg or {}).get("company_name") or "Tally company"
+        return (
+            f"Voucher date {clean_date} is earlier than '{comp}' books/starting date ({start_raw}). "
+            "TallyPrime will reject out-of-period dates; update the Tally company period or use a company covering this date."
+        )
+    mode_l = str((tally_cfg or {}).get("mode") or "").lower()
+    if "educational" in mode_l:
+        day_num = int(clean_date[6:8])
+        if day_num not in (1, 2, 31):
+            return (
+                f"Tally Educational Mode restricts voucher dates to 1st, 2nd, or 31st of the month "
+                f"(voucher date: {clean_date}). TallyPrime Educational Mode rejects other days with 'Voucher date is missing'. "
+                "Use a licensed TallyPrime instance to import this original invoice date."
+            )
+    return None
+
+
+def generate_voucher_xml_preview(
+    *,
+    company_name: str,
+    source_doc_id: str,
+    voucher_type: str,
+    voucher_date: str,
+    party_ledger: str,
+    ledger_entries: list[dict[str, Any]],
+    reference: str = "",
+    narration: str = "",
+    snapshot: Optional[dict[str, Any]] = None,
+    tally_cfg: Optional[dict[str, Any]] = None,
+    date_conflict_requires_decision: bool = False,
+    date_decision: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Generate a validated TallyPrime Import XML preview using existing UID & XML builder without posting."""
+    clean_vtype = _SUPPORTED_VTYPES_BY_LOW.get((voucher_type or "").strip().lower())
+    if not clean_vtype:
+        raise ValueError(f"Unsupported or Unknown voucher type '{voucher_type}'. Select a valid accounting voucher type.")
+    clean_date = str(voucher_date or "").strip()
+    if not _is_valid_yyyymmdd(clean_date):
+        raise ValueError(f"Invalid or missing voucher_date '{voucher_date}' (YYYYMMDD required).")
+    if date_conflict_requires_decision:
+        d_ok, _, d_err = _validate_date_decision(True, date_decision, submitted_date=clean_date)
+        if not d_ok and d_err:
+            raise ValueError(d_err)
+    if not ledger_entries or len(ledger_entries) < 2:
+        raise ValueError("At least 2 balanced ledger entries are required to generate Tally XML.")
+
+    snap_ledgers = {
+        str(l.get("ledger_name") or "").strip(): l
+        for l in ((snapshot or {}).get("ledgers") or [])
+        if l.get("ledger_name")
+    }
+    ancestors = (snapshot or {}).get("group_ancestors") or {}
+
+    for idx, e in enumerate(ledger_entries, start=1):
+        lname = str(e.get("ledger_name") or "").strip()
+        if not lname:
+            raise ValueError(f"Ledger entry #{idx} has a blank ledger name; resolve all ledgers before XML preview.")
+        amt = abs(q2(to_decimal(e.get("amount")) or Decimal("0.00")))
+        if amt <= Decimal("0.00"):
+            raise ValueError(f"Ledger entry '{lname}' must have a non-zero amount.")
+        if snapshot and snap_ledgers:
+            if lname not in snap_ledgers:
+                raise ValueError(f"Ledger '{lname}' does not exist in synced Tally company '{(snapshot or {}).get('company_name') or company_name}'.")
+            side = "debit" if str(e.get("is_deemed_positive")).lower() == "yes" else "credit"
+            allowed_roles = _allowed_roles_for_confirm_entry(clean_vtype, bool(e.get("is_party_ledger")), side)
+            pgroup = str(snap_ledgers[lname].get("parent_group") or "")
+            if not any(is_group_compatible(pgroup, clean_vtype, r, ancestors) for r in allowed_roles):
+                raise ValueError(
+                    f"Ledger '{lname}' (group '{pgroup}') is incompatible with {clean_vtype} ({side})."
+                )
+
+    dr_total = q2(sum((abs(q2(to_decimal(e.get("amount")) or Decimal("0.00"))) for e in ledger_entries if str(e.get("is_deemed_positive")).lower() == "yes"), Decimal("0.00")))
+    cr_total = q2(sum((abs(q2(to_decimal(e.get("amount")) or Decimal("0.00"))) for e in ledger_entries if str(e.get("is_deemed_positive")).lower() != "yes"), Decimal("0.00")))
+    if dr_total <= Decimal("0.00") or abs(dr_total - cr_total) > Decimal("0.01"):
+        raise ValueError(f"Debit ({float(dr_total):.2f}) and Credit ({float(cr_total):.2f}) must balance before XML preview.")
+
+    warnings: list[str] = []
+    date_compat_warn = check_tally_date_compatibility(clean_date, tally_cfg, snapshot)
+    if date_compat_warn:
+        warnings.append(date_compat_warn)
+
+    uid = compute_voucher_uid(
+        company_name=company_name,
+        source_doc_id=source_doc_id,
+        date=clean_date,
+        voucher_type=clean_vtype,
+        ledger_entries=ledger_entries,
+        reference=reference,
+    )
+    objview = "Accounting Voucher View" if clean_vtype in ("Purchase", "Sales", "Debit Note", "Credit Note") else ""
+    xml_text = build_voucher_xml_with_marker(
+        company_name=company_name,
+        date=clean_date,
+        voucher_type=clean_vtype,
+        party_ledger=party_ledger,
+        narration=narration,
+        ledger_entries=ledger_entries,
+        voucher_uid=uid,
+        reference=reference,
+        objview=objview,
+    )
+    return {
+        "voucher_uid": uid,
+        "company_name": company_name,
+        "voucher_type": clean_vtype,
+        "voucher_date": clean_date,
+        "debit_total": float(dr_total),
+        "credit_total": float(cr_total),
+        "warnings": warnings,
+        "xml": xml_text,
     }

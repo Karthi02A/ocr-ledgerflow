@@ -1,0 +1,41 @@
+{
+  "models": [
+    {
+      "name": "Gemini 3.5 Flash Lite",
+      "provider": "gemini",
+      "model_id": "gemini-3.5-flash-lite",
+      "input_cost_per_1m": 0.1,
+      "output_cost_per_1m": 0.4
+    },
+    {
+      "name": "Gemini 3.8 Flash",
+      "provider": "gemini",
+      "model_id": "gemini-3.8-flash",
+      "input_cost_per_1m": 0.5,
+      "output_cost_per_1m": 3.0
+    },
+    {
+      "name": "Demo Mock Model",
+      "provider": "demo",
+      "model_id": "demo/mock-v1",
+      "input_cost_per_1m": 0.0,
+      "output_cost_per_1m": 0.0
+    }
+  ],
+  "vouchers": [
+    {
+      "id": "syn_inv_1",
+      "path": "tests/fixtures/synthetic_invoice.jpg",
+      "critical_fields": {
+        "bill_total": 1180.0
+      }
+    },
+    {
+      "id": "syn_chk_1",
+      "path": "tests/fixtures/synthetic_checklist.jpg",
+      "critical_fields": {
+        "amount": 1180.0
+      }
+    }
+  ]
+}

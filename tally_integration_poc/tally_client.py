@@ -159,3 +159,53 @@ def element_to_dict(el: ET.Element) -> dict[str, Any]:
         else:
             data[tag] = val
     return data
+
+
+def build_ledger_create_xml(
+    *,
+    company_name: str,
+    ledger_name: str,
+    parent_group: str,
+    gstin: str = "",
+    state: str = "",
+    is_billwise_on: bool = False,
+    gst_duty_head: str = "",
+) -> str:
+    """Build a documented TallyPrime All Masters LEDGER ACTION='Create' XML envelope."""
+    extra_tags: list[str] = []
+    if is_billwise_on:
+        extra_tags.append("          <ISBILLWISEON>Yes</ISBILLWISEON>")
+    if state.strip():
+        extra_tags.append(f"          <LEDSTATENAME>{escape(state.strip())}</LEDSTATENAME>")
+    if gstin.strip():
+        extra_tags.append("          <GSTREGISTRATIONTYPE>Regular</GSTREGISTRATIONTYPE>")
+        extra_tags.append(f"          <PARTYGSTIN>{escape(gstin.strip().upper())}</PARTYGSTIN>")
+    if gst_duty_head.strip():
+        extra_tags.append("          <TAXTYPE>GST</TAXTYPE>")
+        extra_tags.append(f"          <GSTDUTYHEAD>{escape(gst_duty_head.strip())}</GSTDUTYHEAD>")
+    extra_xml = ("\n" + "\n".join(extra_tags)) if extra_tags else ""
+    return f"""<ENVELOPE>
+  <HEADER>
+    <TALLYREQUEST>Import Data</TALLYREQUEST>
+  </HEADER>
+  <BODY>
+    <IMPORTDATA>
+      <REQUESTDESC>
+        <REPORTNAME>All Masters</REPORTNAME>
+        <STATICVARIABLES>
+          <SVCURRENTCOMPANY>{escape(company_name)}</SVCURRENTCOMPANY>
+        </STATICVARIABLES>
+      </REQUESTDESC>
+      <REQUESTDATA>
+        <TALLYMESSAGE xmlns:UDF="TallyUDF">
+          <LEDGER NAME="{escape(ledger_name)}" ACTION="Create">
+            <NAME.LIST>
+              <NAME>{escape(ledger_name)}</NAME>
+            </NAME.LIST>
+            <PARENT>{escape(parent_group)}</PARENT>{extra_xml}
+          </LEDGER>
+        </TALLYMESSAGE>
+      </REQUESTDATA>
+    </IMPORTDATA>
+  </BODY>
+</ENVELOPE>"""

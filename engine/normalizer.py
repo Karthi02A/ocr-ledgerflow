@@ -17,7 +17,7 @@ def to_snake_case(label: str) -> str:
     return s or "unknown_field"
 
 
-_MONTH_FORMATS = ("%d-%b-%Y", "%d-%B-%Y", "%d %b %Y", "%d %B %Y")
+_MONTH_FORMATS = ("%d-%b-%Y", "%d-%b-%y", "%d-%B-%Y", "%d-%B-%y", "%d %b %Y", "%d %b %y", "%d %B %Y", "%d %B %y")
 _NUM_DATE_FORMATS = ("%d.%m.%Y", "%d.%m.%y", "%d/%m/%Y", "%d/%m/%y", "%d-%m-%Y", "%d-%m-%y", "%Y-%m-%d")
 
 
