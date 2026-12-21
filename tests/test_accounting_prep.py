@@ -453,6 +453,40 @@ class TestAccountingPrepClientCompatibility(unittest.TestCase):
                 self.assertEqual(body["tally_company_gstin"], "33AAACA1234A1Z5")
                 self.assertEqual(body["accounting"]["party_role_provisional"], "client_is_buyer")
 
+    def test_17_narration_skips_invoice_disclaimers_and_custom_tally_voucher_types_included(self):
+        from engine.accounting_prep import _extract_narration_from_doc, get_tally_capabilities
+
+        doc_disclaimer = {
+            "fields": [
+                {"original_label": "Notes", "generated_key": "notes", "raw_value": "This is Computer genarated bill Seal & Sign not required"},
+            ]
+        }
+        self.assertEqual(_extract_narration_from_doc(doc_disclaimer, {}), "")
+
+        doc_real = {
+            "fields": [
+                {"original_label": "Notes", "generated_key": "notes", "raw_value": "Annual broadband lease renewal for factory"},
+            ]
+        }
+        self.assertEqual(_extract_narration_from_doc(doc_real, {}), "Annual broadband lease renewal for factory")
+
+        snap = _client_snapshot()
+        snap["voucher_types"] = [
+            {"voucher_type_name": "Purchase", "underlying_type": "Purchase", "is_active": True, "affects_stock": False},
+            {"voucher_type_name": "GST Purchase", "underlying_type": "Purchase", "is_active": True, "affects_stock": False},
+            {"voucher_type_name": "Attendance", "underlying_type": "Attendance", "is_active": False, "affects_stock": False},
+        ]
+        caps = get_tally_capabilities(snap, "Purchase")
+        self.assertEqual(caps["active_voucher_types"], ["Purchase", "GST Purchase"])
+        self.assertEqual(caps["total_voucher_types_count"], 3)
+
+        doc_margin_note = {
+            "fields": [
+                {"section": "Handwritten Notes Top", "original_label": "Note", "field_key": "note", "raw_value": "RLTS - Malva", "uncertain": True, "mapping_status": "uncertain"},
+            ]
+        }
+        self.assertEqual(_extract_narration_from_doc(doc_margin_note, {}), "")
+
 
 if __name__ == "__main__":
     unittest.main()

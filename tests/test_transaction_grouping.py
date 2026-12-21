@@ -277,6 +277,37 @@ def test_10_multipage_invoice_consolidation_preserves_final_page_totals():
     print("TG10 PASS: Multi-page invoice consolidation preserves final-page totals.")
 
 
+def test_11_po_amount_bank_and_for_field_suggest_when_checklist_date_precedes_invoice():
+    checklist = {
+        "document_type": "Material Inward Check List",
+        "fields": [
+            {"original_label": "Order No. & Date", "generated_key": "order_no_and_date", "raw_value": "069"},
+            {"original_label": "Date", "generated_key": "date", "raw_value": "05.08.25"},
+            {"original_label": "Purchase Entry Date", "generated_key": "purchase_entry_date", "raw_value": "GPE8/02183/2526"},
+            {"original_label": "For", "generated_key": "for", "raw_value": "ACME ELECTRICALS"},
+            {"original_label": "Bank Details", "generated_key": "bank_details", "raw_value": "INDUSIND A/C NO:650014055299"},
+            {"original_label": "GRAND TOTAL", "generated_key": "grand_total", "raw_value": "88,580.00"},
+        ],
+    }
+    invoice = {
+        "document_type": "Tax Invoice",
+        "fields": [
+            {"original_label": "Company Name", "generated_key": "company_name", "raw_value": "ACME ELECTRICALS"},
+            {"original_label": "Invoice No.", "generated_key": "invoice_no", "raw_value": "GRE8/02183/2526"},
+            {"original_label": "P.O No./Date", "generated_key": "p_o_no_date", "raw_value": "069 / 05.08.2025"},
+            {"original_label": "Dated", "generated_key": "dated", "raw_value": "09-08-2025"},
+            {"original_label": "Bank Details", "generated_key": "bank_details", "raw_value": "INDUSIND A/C NO:650014055299"},
+            {"original_label": "GRAND TOTAL", "generated_key": "grand_total", "raw_value": "88,580.00"},
+        ],
+    }
+    s1 = extract_linking_signals(checklist)
+    s2 = extract_linking_signals(invoice)
+    ev = evaluate_page_pair(s1, s2, is_adjacent=True)
+    assert ev["decision"] == "suggested_group", ev
+    assert ev["confidence"] == "medium", ev
+    assert ev["score"] >= 65, ev
+
+
 if __name__ == "__main__":
     test_1_invoice_plus_inward_checklist()
     test_2_invoice_plus_delivery_note()

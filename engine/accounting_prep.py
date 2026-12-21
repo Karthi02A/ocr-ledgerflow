@@ -527,6 +527,29 @@ def _extract_bank_or_cash_hints(doc: dict[str, Any], interp: dict[str, Any]) -> 
     return hints
 
 
+_NARRATION_BOILERPLATE_MARKERS = (
+    "computer generated",
+    "computer genarated",
+    "seal & sign",
+    "seal and sign",
+    "signature not required",
+    "sign not required",
+    "no signature required",
+    "subject to",
+    "jurisdiction",
+    "goods once sold",
+    "e. & o.e",
+    "e.&o.e",
+    "e&oe",
+    "see overleaf",
+)
+
+
+def _is_boilerplate_narration(text: str) -> bool:
+    low = (text or "").strip().lower()
+    return bool(low and any(m in low for m in _NARRATION_BOILERPLATE_MARKERS))
+
+
 def _extract_narration_from_doc(doc: Any, interp: dict[str, Any]) -> str:
     """Extract explicit OCR narration/remarks from primary document fields if present."""
     if not isinstance(doc, dict):
@@ -556,14 +579,23 @@ def _extract_narration_from_doc(doc: Any, interp: dict[str, Any]) -> str:
         text = str(val or "").strip()
         if not text or text in ("-", "N/A", "n/a", "null", "None", "unclear"):
             continue
-        if "narration" in k:
+        if "narration" in k and not _is_boilerplate_narration(text):
             return text
-        if k in ("remarks", "remark", "note", "notes") and not fallback_remark:
+        is_uncertain = bool(fld.get("uncertain")) or str(fld.get("mapping_status") or "").strip().lower() == "uncertain"
+        sec_low = str(fld.get("section") or "").strip().lower()
+        is_margin_note = "handwritten" in sec_low or "margin" in sec_low
+        if (
+            k in ("remarks", "remark", "note", "notes")
+            and not fallback_remark
+            and not is_uncertain
+            and not is_margin_note
+            and not _is_boilerplate_narration(text)
+        ):
             fallback_remark = text
     if fallback_remark:
         return fallback_remark
     notes = str(interp.get("notes") or doc.get("narration") or "").strip()
-    return notes
+    return "" if _is_boilerplate_narration(notes) else notes
 
 
 def _snapshot_max_age() -> tuple[timedelta, str]:
@@ -1322,7 +1354,18 @@ def prepare_accounting_proposal(
             })
 
     extracted_narration = _extract_narration_from_doc(doc_for_acc, interp)
-    fallback_narration = f"{vtype} - {party_raw}".strip() if party_raw else str(vtype or "").strip()
+    inv_ref = str(interp.get("voucher_number") or interp.get("reference_number") or "").strip()
+    first_item_desc = ""
+    if interp.get("line_items"):
+        desc_lines = str((interp["line_items"][0] or {}).get("description") or "").splitlines()
+        first_item_desc = desc_lines[0].strip() if desc_lines else ""
+    base_narr = f"{vtype} - {party_raw}".strip() if party_raw else str(vtype or "").strip()
+    extra_parts = [base_narr] if base_narr else []
+    if inv_ref:
+        extra_parts.append(f"Ref: {inv_ref}")
+    if first_item_desc:
+        extra_parts.append(first_item_desc[:60])
+    fallback_narration = " | ".join(extra_parts)
     proposed_narration = extracted_narration or fallback_narration
     tally_capabilities = get_tally_capabilities(snapshot, vtype, has_tax_lines=bool(tax_lines))
     stock_item_rows = _map_extracted_line_items(interp, snapshot)
@@ -1384,7 +1427,8 @@ def get_tally_capabilities(
     active_vtypes = [
         str(v.get("voucher_type_name") or "").strip()
         for v in vtypes_raw
-        if v.get("is_active") and str(v.get("voucher_type_name") or "").strip().lower() in _SUPPORTED_VTYPES_BY_LOW
+        if v.get("is_active")
+        and str(v.get("underlying_type") or v.get("voucher_type_name") or "").strip().lower() in _SUPPORTED_VTYPES_BY_LOW
     ]
     if not active_vtypes:
         active_vtypes = list(SUPPORTED_VOUCHER_TYPES)
@@ -1438,6 +1482,7 @@ def get_tally_capabilities(
 
     return {
         "active_voucher_types": active_vtypes,
+        "total_voucher_types_count": len(vtypes_raw),
         "has_inventory": has_inventory,
         "inventory_mode": "inventory" if (has_inventory and affects_stock) else "accounting_only",
         "has_gst_ledgers": has_gst_ledgers,

@@ -40,6 +40,19 @@ body {
 }
 @media (max-width: 960px) {
   .app-shell { grid-template-columns: 1fr; }
+  .sidebar { padding: 10px 14px; gap: 10px; }
+  .sidebar-nav {
+    flex-direction: row;
+    overflow-x: auto;
+    gap: 6px;
+    padding-bottom: 2px;
+  }
+  .nav-item {
+    width: auto;
+    white-space: nowrap;
+    padding: 8px 12px;
+    flex-shrink: 0;
+  }
 }
 
 /* LEFT DARK NAVY SIDEBAR */
@@ -161,8 +174,21 @@ body {
   grid-template-columns: 1fr 1fr;
   gap: 16px;
 }
+.acc-layout-grid {
+  grid-template-columns: minmax(380px, 43%) minmax(0, 1fr);
+  align-items: start;
+}
+@media (max-width: 1180px) {
+  .acc-layout-grid { grid-template-columns: 1fr; }
+}
 @media (max-width: 1100px) {
   .two-col-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 768px) {
+  .page-topbar { padding: 12px 14px; flex-wrap: wrap; }
+  .screen-wrap, .content-area { padding: 12px; }
+  .form-grid { grid-template-columns: 1fr; }
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 .toolbar-row {
@@ -178,7 +204,42 @@ body {
   gap: 12px;
 }
 .field { display: flex; flex-direction: column; gap: 4px; }
+.field-full { grid-column: 1 / -1; }
 .field label { font-size: 12px; color: var(--muted); font-weight: 500; }
+
+.table-scroll { width: 100%; overflow-x: auto; }
+.acc-ledger-table { table-layout: auto; width: 100%; }
+.acc-ledger-table th:nth-child(1),
+.acc-ledger-table td:nth-child(1) { min-width: 190px; }
+.acc-ledger-table th:nth-child(2),
+.acc-ledger-table td:nth-child(2) { min-width: 100px; white-space: normal; }
+.acc-ledger-table th:nth-child(3),
+.acc-ledger-table th:nth-child(4),
+.acc-ledger-table td:nth-child(3),
+.acc-ledger-table td:nth-child(4) { width: 96px; white-space: nowrap; }
+.acc-ledger-table th:nth-child(5),
+.acc-ledger-table td:nth-child(5) { width: 106px; white-space: nowrap; }
+.acc-ledger-table td { vertical-align: top; }
+.acc-ledger-table .acc-dr-inp,
+.acc-ledger-table .acc-cr-inp {
+  width: 88px;
+  min-width: 88px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  padding: 6px 8px;
+}
+.acc-ledger-table .btn-group { flex-wrap: wrap; gap: 4px; }
+.acc-ledger-table .acc-alt-pick { max-width: 100%; white-space: normal; text-align: left; }
+.acc-date-table { font-size: 12px; width: 100%; }
+.acc-date-table th, .acc-date-table td { padding: 6px 8px; vertical-align: top; }
+.acc-date-table th:nth-child(1), .acc-date-table td:nth-child(1) { width: 46px; text-align: center; }
+.acc-date-table th:nth-child(3), .acc-date-table td:nth-child(3) { white-space: nowrap; }
+.acc-stock-table { width: 100%; font-size: 12.5px; }
+.acc-stock-table th, .acc-stock-table td { padding: 7px 8px; vertical-align: top; }
+.acc-stock-table th:nth-child(2), .acc-stock-table td:nth-child(2),
+.acc-stock-table th:nth-child(3), .acc-stock-table td:nth-child(3) { white-space: nowrap; }
+.acc-stock-table .badge { font-size: 10.5px; padding: 2px 6px; }
+.badge { white-space: nowrap; }
 
 input[type="text"], input[type="number"], select {
   background: var(--surface-2);
@@ -292,9 +353,10 @@ input[type="text"], input[type="number"], select {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
-  padding: 10px 14px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
 }
 .filter-tabs, .view-tabs { display: flex; gap: 4px; }
 .filter-tab, .view-tab {
@@ -316,8 +378,9 @@ input[type="text"], input[type="number"], select {
   display: grid;
   grid-template-columns: 48% 52%;
   gap: 14px;
-  height: calc(100vh - 200px);
-  min-height: 520px;
+  height: calc(100vh - 145px);
+  min-height: 620px;
+  align-items: stretch;
 }
 @media (max-width: 1080px) {
   .review-split { grid-template-columns: 1fr; height: auto; }
@@ -325,23 +388,38 @@ input[type="text"], input[type="number"], select {
 .viewer-pane, .editor-pane {
   display: flex;
   flex-direction: column;
+  height: 100%;
   min-height: 0;
 }
 .viewer-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--border);
+  gap: 8px;
+  padding-bottom: 8px;
   margin-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.viewer-header > div:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.viewer-header .btn-group {
+  flex-wrap: nowrap;
+  gap: 4px;
+  flex-shrink: 0;
 }
 .viewer-canvas {
   flex: 1;
+  min-height: 0;
   overflow: auto;
   background: var(--surface-2);
   border-radius: 8px;
-  display: grid;
-  place-items: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   padding: 10px;
 }
 .editor-scroll {

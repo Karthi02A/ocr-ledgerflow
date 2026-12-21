@@ -303,10 +303,10 @@ def extract_linking_signals(page_doc: dict[str, Any], role: Optional[str] = None
             if not fallback_company_name and key in ("company_name", "issuer_name", "organization_name"):
                 fallback_company_name = val
 
-        if not signatory_company_name and ("signatory" in lbl or key.startswith("for_")):
+        if not signatory_company_name and ("signatory" in lbl or key == "for" or key.startswith("for_")):
             cleaned_sig = re.sub(r"\[[^\]]*\]", "", val).strip()
             m_for = re.match(r"^for\s+(.+)$", cleaned_sig, re.I)
-            cand_sig = m_for.group(1).strip() if m_for else (cleaned_sig if key.startswith("for_") else "")
+            cand_sig = m_for.group(1).strip() if m_for else (cleaned_sig if (key == "for" or key.startswith("for_")) else "")
             if cand_sig and cand_sig.lower() not in ("signature", "stamp", "authorised signatory", "authorized signatory"):
                 signatory_company_name = cand_sig
 
@@ -608,6 +608,15 @@ def evaluate_page_pair(
                 "confidence": "high",
                 "score": 85 + (2 if is_adjacent else 0),
                 "reasons": ["Matching PO/Delivery Note number, amount, and corroborating party/date."],
+            }
+        if (po_match or dn_match) and amt_ok and (same_party or bank_match) and not date_ok:
+            return {
+                "decision": "suggested_group",
+                "confidence": "medium",
+                "score": 65 + (4 if same_party else 0) + (4 if bank_match else 0),
+                "reasons": [
+                    f"Matching PO/Delivery Note, amount, and corroborating party/bank, but checklist date ({supp.get('date')}) precedes invoice date ({prim.get('date')}); confirmation required."
+                ],
             }
 
         # Medium evidence: supporting doc with matching amount + date sanity (+ same party / bank / date overlap / adjacent), missing invoice_no -> suggest only

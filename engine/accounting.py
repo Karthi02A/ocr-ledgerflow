@@ -277,6 +277,15 @@ def _flatten_doc(extracted_doc: Optional[dict[str, Any]]) -> tuple[str, list[dic
     # If already consolidated by transaction_grouping, preserve primary document fields & avoid duplicate supporting amounts
     if "primary_role" in extracted_doc and "supporting_documents" in extracted_doc:
         raw_parts = [str((p.get("raw_ocr") or {}).get("raw_text") or "") for p in (pages or []) if isinstance(p, dict)]
+        if not any(raw_parts):
+            top_rt = str(
+                (extracted_doc.get("raw_ocr") or {}).get("raw_text")
+                or extracted_doc.get("raw_ocr_text")
+                or extracted_doc.get("raw_text")
+                or ""
+            )
+            if top_rt:
+                raw_parts = [top_rt]
         return (
             str(extracted_doc.get("document_type") or "Unknown"),
             list(extracted_doc.get("fields") or []),
@@ -816,10 +825,17 @@ def _parse_tables(
 
                 # Regular product/service line item row
                 desc = ""
-                for k in ("description_of_goods", "description", "particulars", "item", "item_name", "service"):
+                for k in ("description_of_goods", "description", "particulars", "item", "item_name", "service", "products", "product"):
                     if row_map.get(k):
                         desc = str(row_map[k]).strip()
                         break
+                if not desc:
+                    for k, v in row_map.items():
+                        if v and any(t in k for t in ("product", "description", "particular", "item", "goods", "service", "material")) and not any(
+                            ex in k for ex in ("code", "hsn", "sac", "rate", "qty", "quantity", "unit", "tax", "gst", "amount", "price", "disc")
+                        ):
+                            desc = str(v).strip()
+                            break
                 if not desc and not any(headers):
                     text_cells = [
                         str(v or "").strip()
@@ -837,17 +853,51 @@ def _parse_tables(
                 if amt is None and row_vals:
                     amt = to_decimal(row_vals[-1])
                 if desc or amt is not None:
-                    qty = to_decimal(row_map.get("quantity") or row_map.get("qty"))
+                    raw_qty = row_map.get("quantity") or row_map.get("qty")
+                    if raw_qty in ("", None):
+                        for k, v in row_map.items():
+                            if v not in ("", None) and ("qty" in k or "quantity" in k or k.startswith("units_") or "weight" in k) and "rate" not in k and not k.startswith("per_"):
+                                raw_qty = v
+                                break
+                    qty = to_decimal(raw_qty)
+                    parsed_unit = str(row_map.get("per") or row_map.get("per_unit") or row_map.get("unit") or row_map.get("uom") or "").strip()
+                    if not parsed_unit:
+                        for k, v in row_map.items():
+                            if v not in ("", None) and ("uom" in k or k.endswith("_unit") or k == "units"):
+                                parsed_unit = str(v).strip()
+                                break
+                    if qty is None and raw_qty not in ("", None):
+                        first_qty_line = str(raw_qty).strip().splitlines()[0].strip()
+                        mq = re.match(r"^([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]+)?)\s*([A-Za-z]{1,12})?", first_qty_line)
+                        if mq:
+                            qty = to_decimal(mq.group(1))
+                            if not parsed_unit and mq.group(2):
+                                parsed_unit = mq.group(2).strip()
                     rate = to_decimal(row_map.get("rate_per_qty") or row_map.get("rate") or row_map.get("unit_rate"))
+                    if rate is None:
+                        for k, v in row_map.items():
+                            if v not in ("", None) and "rate" in k and not any(ex in k for ex in ("tax_rate", "gst_rate", "cgst", "sgst", "igst", "cess", "disc")):
+                                cand_r = to_decimal(v)
+                                if cand_r is not None:
+                                    rate = cand_r
+                                    break
                     disc = to_decimal(row_map.get("discount") or row_map.get("disc_amt")) or Decimal("0.00")
-                    hsn = str(row_map.get("hsn_sac") or row_map.get("hsn") or row_map.get("sac") or "").strip()
+                    hsn = str(row_map.get("hsn_sac") or row_map.get("hsn") or row_map.get("sac") or row_map.get("hsn_code") or row_map.get("hsn_code_no") or "").strip()
+                    if not hsn:
+                        for k, v in row_map.items():
+                            if v not in ("", None) and ("hsn" in k or "sac" in k):
+                                hsn = str(v).strip()
+                                break
                     tax_pct = _extract_rate_pct(str(row_map.get("gst_rate") or row_map.get("tax_rate") or ""))
+                    # Skip unlabeled subtotal/summary rows that only carry a trailing amount
+                    if not desc and not hsn and qty is None and rate is None:
+                        continue
                     line_items.append(
                         AccountingLineItem(
                             description=desc,
                             hsn_sac=hsn,
                             quantity=qty,
-                            unit=str(row_map.get("per") or row_map.get("unit") or "").strip(),
+                            unit=parsed_unit,
                             rate=rate,
                             discount=q2(abs(disc)),
                             taxable_amount=q2(amt) if amt is not None else None,
@@ -1480,6 +1530,20 @@ def interpret_and_validate_accounting(
         and not is_client_supporting_header
     ):
         seller_name = supporting_header_name
+
+    # Recover OCR-clipped leading characters in header company_name using full "For <COMPANY>" signature line
+    if seller_name and not has_explicit_seller_field and raw_text:
+        s_low = seller_name.strip().lower()
+        for m_for in re.finditer(r"(?im)^\s*for\s+([A-Z][A-Za-z0-9&.,' \-]{3,60})\s*$", raw_text):
+            cand_full = m_for.group(1).strip()
+            c_low = cand_full.lower()
+            if (
+                len(cand_full) > len(seller_name.strip())
+                and s_low in c_low
+                and not (c_name and _normalize_company_for_match(c_name) in _normalize_company_for_match(cand_full))
+            ):
+                seller_name = cand_full
+                break
     if (
         has_inward_supporting
         and seller_name

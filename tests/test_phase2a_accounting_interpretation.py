@@ -243,3 +243,115 @@ def test_consolidated_checklist_plus_supplier_details_invoice_preserves_purchase
     assert res["buyer_name"] == "CLIENT CORP PVT. LTD."
     assert res["voucher_type_candidate"] == "Purchase"
     assert res["reconciliation"]["status"] == "matched"
+
+
+def test_clipped_header_company_name_recovered_from_for_signature_line():
+    doc = {
+        "document_type": "Invoice cum Delivery Challan",
+        "primary_role": "PRIMARY_INVOICE",
+        "supporting_documents": [],
+        "raw_ocr_text": "INVOICE\nVANTHEE ENTERPRISES\nGST No. 33AACFJ9262B1ZO\nFor JAVANTHEE ENTERPRISES\nPartner",
+        "fields": [
+            {"section": "Header", "original_label": "Company Name", "generated_key": "company_name", "raw_value": "VANTHEE ENTERPRISES"},
+            {"section": "Header", "original_label": "GSTIN", "generated_key": "gstin", "raw_value": "33AACFJ9262B1ZO"},
+            {"section": "Buyer", "original_label": "Buyer Name", "generated_key": "buyer_name", "raw_value": "CLIENT CORP PVT. LTD."},
+            {"section": "Header", "original_label": "Date", "generated_key": "date", "raw_value": "2025-07-31"},
+            {"section": "Summary", "original_label": "Total Amount", "generated_key": "total_amount", "raw_value": "4986.00"},
+        ],
+        "tables": [],
+    }
+    res = interpret_and_validate_accounting(
+        doc,
+        client_company_name="CLIENT CORP PVT. LTD.",
+        client_company_gstin="33ZZZZZ9999Z1Z1",
+    )
+    assert res["seller_name"] == "JAVANTHEE ENTERPRISES"
+    assert res["voucher_type_candidate"] == "Purchase"
+
+
+def test_multiline_quantity_with_unit_parses_numeric_qty_and_unit():
+    doc = {
+        "document_type": "Tax Invoice",
+        "fields": [
+            {"section": "Header", "original_label": "Company Name", "generated_key": "company_name", "raw_value": "ACME CHEMICALS"},
+            {"section": "Header", "original_label": "Invoice Date", "generated_key": "invoice_date", "raw_value": "2025-07-31"},
+            {"section": "Summary", "original_label": "Total Amount", "generated_key": "total_amount", "raw_value": "10000.00"},
+        ],
+        "tables": [
+            {
+                "headers": ["SI No", "Description of Goods", "HSN/SAC", "Quantity", "Rate", "per", "Amount"],
+                "rows": [["1", "Anabond - 909", "32141000", "5 Nos\n5 Nos", "2,000.00", "Nos", "10,000.00"]],
+            }
+        ],
+    }
+    res = interpret_and_validate_accounting(doc)
+    assert len(res["line_items"]) == 1
+    assert res["line_items"][0]["quantity"] == "5"
+    assert res["line_items"][0]["unit"] == "Nos"
+
+
+def test_unlabeled_subtotal_row_not_added_as_phantom_line_item():
+    doc = {
+        "document_type": "Tax Invoice",
+        "fields": [
+            {"section": "Header", "original_label": "Company Name", "generated_key": "company_name", "raw_value": "ACME COPIERS"},
+            {"section": "Header", "original_label": "Invoice Date", "generated_key": "invoice_date", "raw_value": "2025-09-10"},
+            {"section": "Summary", "original_label": "Total Amount", "generated_key": "total_amount", "raw_value": "2006.00"},
+        ],
+        "tables": [
+            {
+                "headers": ["SI. No", "Description of Goods", "HSN/SAC", "Quantity", "Rate", "Amount"],
+                "rows": [
+                    ["1", "Toner Refilling", "8443", "1", "1200.00", "1,200.00"],
+                    ["2", "Service Charge", "", "1", "500.00", "500.00"],
+                    ["", "", "", "", "", "1,700.00"],
+                ],
+            },
+            {
+                "headers": ["HSN / SAC", "Taxable Value", "Central Tax Rate", "Central Tax Amount", "State Tax Rate", "State Tax Amount"],
+                "rows": [["8443", "1,700.00", "9%", "153.00", "9%", "153.00"]],
+            },
+        ],
+    }
+    res = interpret_and_validate_accounting(doc)
+    assert len(res["line_items"]) == 2
+    assert [li["description"] for li in res["line_items"]] == ["Toner Refilling", "Service Charge"]
+    assert res["subtotal_taxable"] == "1700.00"
+    assert res["reconciliation"]["status"] == "matched"
+
+
+def test_variant_table_headers_products_hsn_units_per_unit_extracted():
+    doc = {
+        "document_type": "Invoice cum Delivery Challan",
+        "fields": [
+            {"section": "Header", "original_label": "Company Name", "generated_key": "company_name", "raw_value": "JAVANTHEE ENTERPRISES"},
+            {"section": "Header", "original_label": "Date", "generated_key": "date", "raw_value": "2025-07-31"},
+            {"section": "Summary", "original_label": "Total Amount", "generated_key": "total_amount", "raw_value": "4986.00"},
+        ],
+        "tables": [
+            {
+                "headers": ["Packing Nos", "Units Kg/Litre Board/M. Sq.", "Products", "HSN Code No.", "Rate ₹", "Per Unit", "Amount ₹"],
+                "rows": [
+                    ["1", "5.000", "ARALDITE CY 205", "39073010", "625.00", "Kg", "3,125.00"],
+                    ["1", "1.000", "ARADUR HY 951", "29212990", "1,100.00", "Kg", "1,100.00"],
+                ],
+            },
+            {
+                "headers": ["HSN/SAC", "Taxable Value ₹", "Central Tax Rate", "Central Tax Amount ₹", "State Tax Rate", "State Tax Amount ₹"],
+                "rows": [
+                    ["39073010", "3,125.00", "9%", "281.43", "9%", "281.43"],
+                    ["29212990", "1,100.00", "9%", "99.07", "9%", "99.07"],
+                ],
+            },
+        ],
+    }
+    res = interpret_and_validate_accounting(doc)
+    assert len(res["line_items"]) == 2
+    assert res["line_items"][0]["description"] == "ARALDITE CY 205"
+    assert res["line_items"][0]["hsn_sac"] == "39073010"
+    assert res["line_items"][0]["quantity"] == "5.000"
+    assert res["line_items"][0]["unit"] == "Kg"
+    assert res["line_items"][0]["rate"] == "625.00"
+    assert res["line_items"][1]["description"] == "ARADUR HY 951"
+    assert res["line_items"][1]["quantity"] == "1.000"
+    assert res["reconciliation"]["status"] == "matched"

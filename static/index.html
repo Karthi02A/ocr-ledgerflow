@@ -4,7 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Voucher OCR &amp; Tally Import</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261216" />
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="/static/styles.css?v=20261221c" />
 </head>
 <body>
   <div class="app-shell">
@@ -337,7 +338,7 @@
           </div>
         </div>
 
-        <div id="accBody" class="two-col-grid">
+        <div id="accBody" class="two-col-grid acc-layout-grid">
           <div class="stack-sm">
             <div class="card">
               <h2>1. Company &amp; Batch Context</h2>
@@ -363,10 +364,15 @@
                   </select>
                 </div>
                 <div class="field"><label id="accDateLabel">Voucher Date (YYYYMMDD)</label><input id="accDate" type="text" placeholder="20260402" /></div>
-                <div class="field"><label id="accPartyLabel">Party Ledger</label><input id="accParty" type="text" list="tallyLedgerOptions" /></div>
+                <div class="field field-full"><label id="accPartyLabel">Party Ledger</label>
+                  <select id="accPartySelect" aria-label="Compatible Tally Party Ledgers" style="margin-bottom:4px;">
+                    <option value="__custom__">Use OCR / Custom Ledger Name</option>
+                  </select>
+                  <input id="accParty" type="text" list="tallyLedgerOptions" placeholder="Enter or select party ledger" />
+                </div>
                 <div class="field"><label id="accCounterLabel">Counter / Settlement Ledger</label><select id="accCounterSelect"><option value="">Auto-detect compatible ledger</option></select></div>
                 <div class="field"><label id="accRefLabel">Invoice / Reference No</label><input id="accRef" type="text" /></div>
-                <div class="field"><label>Narration</label><input id="accNarration" type="text" /></div>
+                <div class="field field-full"><label>Narration</label><input id="accNarration" type="text" /></div>
               </div>
               <datalist id="tallyLedgerOptions"></datalist>
               <div id="accDateDecisionCard" class="hidden" style="margin-top:12px; padding:10px; border:1px solid var(--border, #d1d5db); border-radius:6px; background:var(--surface-alt, #f9fafb);">
@@ -375,12 +381,14 @@
                   <span id="accDateDecisionBadge" class="badge badge-warn">Pending Decision</span>
                 </div>
                 <div id="accDateDecisionSummary" class="hint" style="margin-bottom:8px;"></div>
-                <table class="data-table" style="margin-bottom:8px;">
-                  <thead>
-                    <tr><th>Select</th><th>Role</th><th>Date</th><th>Source Document</th><th>Field / Section</th></tr>
-                  </thead>
-                  <tbody id="accDateCandidatesBody"></tbody>
-                </table>
+                <div class="table-scroll">
+                  <table class="data-table acc-date-table" style="margin-bottom:8px;">
+                    <thead>
+                      <tr><th>Select</th><th>Role</th><th>Date</th><th>Source Document</th><th>Field / Section</th></tr>
+                    </thead>
+                    <tbody id="accDateCandidatesBody"></tbody>
+                  </table>
+                </div>
                 <div style="display:flex; gap:8px; align-items:center;">
                   <button type="button" id="btnAccConfirmDate" class="btn btn-primary btn-sm">Confirm Governing Date</button>
                   <span id="accDateDecisionNote" class="hint"></span>
@@ -395,25 +403,29 @@
                 <h2>3. Ledger Mapping</h2>
                 <span id="accBalanceBadge" class="badge badge-muted">-</span>
               </div>
-              <table class="data-table">
-                <thead>
-                  <tr><th>Ledger</th><th>Group</th><th>Debit (&#8377;)</th><th>Credit (&#8377;)</th><th>Mapping Status</th></tr>
-                </thead>
-                <tbody id="accLedgerBody">
-                  <tr><td colspan="5" class="muted">Select a transaction and click Prepare / Map Ledgers.</td></tr>
-                </tbody>
-              </table>
+              <div class="table-scroll">
+                <table class="data-table acc-ledger-table">
+                  <thead>
+                    <tr><th>Ledger</th><th>Group</th><th>Debit (&#8377;)</th><th>Credit (&#8377;)</th><th>Mapping Status</th></tr>
+                  </thead>
+                  <tbody id="accLedgerBody">
+                    <tr><td colspan="5" class="muted">Select a transaction and click Prepare / Map Ledgers.</td></tr>
+                  </tbody>
+                </table>
+              </div>
               <div id="accStockSection" class="mt-12 hidden">
                 <div class="card-header" style="margin-bottom:6px;">
                   <h3 style="margin:0;font-size:14px;">Extracted Line Items &amp; Tally Stock Mapping</h3>
                   <span id="accStockModeBadge" class="badge badge-info">Accounting-Only</span>
                 </div>
-                <table class="data-table">
-                  <thead>
-                    <tr><th>Extracted Item</th><th>Qty / Unit</th><th>Rate / Amt (&#8377;)</th><th>Tally Stock Item</th><th>Status</th></tr>
-                  </thead>
-                  <tbody id="accStockBody"></tbody>
-                </table>
+                <div class="table-scroll">
+                  <table class="data-table acc-stock-table">
+                    <thead>
+                      <tr><th>Extracted Item</th><th>Qty / Unit</th><th>Rate / Amt (&#8377;)</th><th>Tally Stock Item</th><th>Status</th></tr>
+                    </thead>
+                    <tbody id="accStockBody"></tbody>
+                  </table>
+                </div>
               </div>
             </div>
 

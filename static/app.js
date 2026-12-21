@@ -97,6 +97,68 @@ async function loadHeaderBadges() {
 }
 
 // ==================== SCREEN 1: DASHBOARD ====================
+function _resetReviewUi() {
+  revDocs = [];
+  revSelectedDoc = null;
+  revWorkingExtracted = null;
+  revDirty = false;
+  if ($("docSelect")) $("docSelect").innerHTML = '<option value="">No documents</option>';
+  if ($("viewerTitle")) $("viewerTitle").textContent = "No document selected";
+  if ($("viewerSub")) $("viewerSub").textContent = "";
+  if ($("docImage")) { $("docImage").src = ""; $("docImage").classList.add("hidden"); }
+  if ($("viewerEmpty")) $("viewerEmpty").classList.remove("hidden");
+  if ($("docMetaStrip")) $("docMetaStrip").textContent = "No document loaded.";
+  if ($("extractedContainer")) $("extractedContainer").innerHTML = '<p class="muted">Select a document to review extracted fields.</p>';
+  if ($("revGroupingBanner")) { $("revGroupingBanner").classList.add("hidden"); $("revGroupingBanner").innerHTML = ""; }
+  if ($("docTitleBadge")) $("docTitleBadge").classList.add("hidden");
+  if ($("docStatusBadge")) { $("docStatusBadge").textContent = "-"; $("docStatusBadge").className = "badge badge-muted"; }
+  if ($("fReviewNote")) $("fReviewNote").value = "";
+  ["btnAddField", "btnCopyJson", "btnSaveCorrections", "btnMarkReviewed", "btnSendToAccounting", "btnPrevDoc", "btnNextDoc", "btnDocPrevPage", "btnDocNextPage"].forEach((id) => {
+    if ($(id)) $(id).disabled = true;
+  });
+}
+
+function _resetAccountingUi() {
+  accPreparedData = null;
+  _resetAccOverrides();
+  if ($("accTxId")) $("accTxId").value = "";
+  if ($("accDate")) $("accDate").value = "";
+  if ($("accParty")) $("accParty").value = "";
+  if ($("accPartySelect")) $("accPartySelect").innerHTML = '<option value="__custom__">Enter / Custom Ledger</option>';
+  if ($("accRef")) $("accRef").value = "";
+  if ($("accNarration")) $("accNarration").value = "";
+  if ($("accCompanyContext")) $("accCompanyContext").textContent = "Select a batch and transaction to inspect Tally company & client profile context.";
+  if ($("accCapabilitiesBar")) $("accCapabilitiesBar").innerHTML = "";
+  if ($("accLedgerBody")) $("accLedgerBody").innerHTML = '<tr><td colspan="5" class="muted">No reviewed/extracted transactions in this batch.</td></tr>';
+  if ($("accStockBody")) $("accStockBody").innerHTML = "";
+  if ($("accStockSection")) $("accStockSection").classList.add("hidden");
+  if ($("accMissingMastersCard")) $("accMissingMastersCard").classList.add("hidden");
+  if ($("accDateDecisionCard")) $("accDateDecisionCard").classList.add("hidden");
+  if ($("accWarnings")) $("accWarnings").innerHTML = "";
+  if ($("accXmlPreviewPre")) { $("accXmlPreviewPre").textContent = ""; $("accXmlPreviewPre").classList.add("hidden"); }
+  if ($("accBalanceBadge")) { $("accBalanceBadge").textContent = "-"; $("accBalanceBadge").className = "badge badge-muted"; }
+  if ($("accTotalsLabel")) $("accTotalsLabel").textContent = "Dr: 0.00 | Cr: 0.00";
+  if ($("btnAccConfirm")) $("btnAccConfirm").disabled = true;
+  if ($("btnAccXmlPreview")) $("btnAccXmlPreview").disabled = true;
+}
+
+function _clearBatchScopedUiState(batchId) {
+  if (dashBatchId === batchId) dashBatchId = "";
+  if (revBatchId === batchId) {
+    revBatchId = "";
+    _resetReviewUi();
+  }
+  if (accBatchId === batchId) {
+    accBatchId = "";
+    pendingAccTxId = null;
+    _resetAccountingUi();
+  }
+  if (activeBatch && activeBatch.batch_id === batchId) {
+    activeBatch = null;
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  }
+}
+
 async function archiveBatchWithConfirm(batchId) {
   if (!batchId) return;
   const msg =
@@ -115,8 +177,7 @@ async function archiveBatchWithConfirm(batchId) {
     showGlobalAlert(err.detail || "Archive batch failed");
     return;
   }
-  if (dashBatchId === batchId) dashBatchId = "";
-  if (revBatchId === batchId) revBatchId = "";
+  _clearBatchScopedUiState(batchId);
   await loadDashboard();
 }
 
@@ -160,12 +221,7 @@ async function deleteBatchWithConfirm(batchId) {
     showGlobalAlert(err.detail || "Delete batch failed");
     return;
   }
-  if (dashBatchId === batchId) dashBatchId = "";
-  if (revBatchId === batchId) revBatchId = "";
-  if (activeBatch && activeBatch.batch_id === batchId) {
-    activeBatch = null;
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-  }
+  _clearBatchScopedUiState(batchId);
   await loadDashboard();
 }
 
@@ -876,7 +932,14 @@ async function loadReviewBatches() {
     ? batches.map((b) => `<option value="${escapeHtml(b.batch_id)}">${escapeHtml(b.batch_id)} (${b.total_files} docs)</option>`).join("")
     : '<option value="">No batches available</option>';
 
-  if (!revBatchId && batches.length) revBatchId = batches[0].batch_id;
+  if (!batches.length) {
+    revBatchId = "";
+    _resetReviewUi();
+    return;
+  }
+  if (!revBatchId || !batches.some((b) => b.batch_id === revBatchId)) {
+    revBatchId = batches[0].batch_id;
+  }
   if (revBatchId) {
     $("revBatchSelect").value = revBatchId;
     await loadReviewBatchDocs(revBatchId);
@@ -1090,10 +1153,15 @@ function applyZoom() {
   const img = $("docImage");
   if (revFitMode) {
     img.style.width = "auto";
+    img.style.height = "auto";
     img.style.maxWidth = "100%";
+    img.style.maxHeight = "100%";
+    img.style.objectFit = "contain";
     $("zoomLabel").textContent = "Fit";
   } else {
     img.style.maxWidth = "none";
+    img.style.maxHeight = "none";
+    img.style.height = "auto";
     img.style.width = `${revZoom}%`;
     $("zoomLabel").textContent = `${revZoom}%`;
   }
@@ -1515,6 +1583,8 @@ function _resetAccOverrides() {
   }
 }
 
+let pendingAccTxId = null;
+
 async function loadAccountingTransactions(preferredBatchId = null) {
   _resetAccOverrides();
   if (preferredBatchId !== null) accBatchId = preferredBatchId;
@@ -1532,7 +1602,14 @@ async function loadAccountingTransactions(preferredBatchId = null) {
     }
     const data = await res.json();
     const batches = data.available_batches || [];
-    if (data.batch_id) accBatchId = data.batch_id;
+    if (!batches.length) {
+      accBatchId = "";
+      pendingAccTxId = null;
+    } else if (!accBatchId || !batches.some((b) => b.batch_id === accBatchId)) {
+      accBatchId = data.batch_id || batches[0].batch_id;
+    } else if (data.batch_id) {
+      accBatchId = data.batch_id;
+    }
     if (batchSel) {
       batchSel.innerHTML = batches.length
         ? batches
@@ -1547,13 +1624,14 @@ async function loadAccountingTransactions(preferredBatchId = null) {
     sel.innerHTML = txs.length
       ? txs.map((t) => `<option value="${escapeHtml(t.batch_id)}||${escapeHtml(t.file_id)}">${escapeHtml(t.filename)} (${escapeHtml(t.review_status)})</option>`).join("")
       : '<option value="">No transactions in selected batch</option>';
+    if (pendingAccTxId && Array.from(sel.options).some((o) => o.value === pendingAccTxId)) {
+      sel.value = pendingAccTxId;
+    }
+    pendingAccTxId = null;
     if (txs.length) {
       await prepareSelectedAccounting();
     } else {
-      accPreparedData = null;
-      $("accLedgerBody").innerHTML = '<tr><td colspan="5" class="muted">No reviewed/extracted transactions in this batch.</td></tr>';
-      if ($("accMissingMastersCard")) $("accMissingMastersCard").classList.add("hidden");
-      validateAccUiState();
+      _resetAccountingUi();
     }
   } catch (err) {
     showGlobalAlert(`Failed to load accounting transactions: ${err.message || err}`);
@@ -1636,14 +1714,35 @@ function validateAccUiState() {
   return uniqueBlocking.length === 0;
 }
 
+function _isBoilerplateNarration(text) {
+  const low = String(text || "").trim().toLowerCase();
+  if (!low) return false;
+  return [
+    "computer generated",
+    "computer genarated",
+    "seal & sign",
+    "seal and sign",
+    "signature not required",
+    "sign not required",
+    "no signature required",
+    "subject to",
+    "jurisdiction",
+    "goods once sold",
+    "e. & o.e",
+    "e.&o.e",
+    "e&oe",
+    "see overleaf",
+  ].some((m) => low.includes(m));
+}
+
 function _extractDocNarration(data) {
   if (!data) return "";
-  if (data.extracted_narration && String(data.extracted_narration).trim()) {
+  if (data.extracted_narration && String(data.extracted_narration).trim() && !_isBoilerplateNarration(data.extracted_narration)) {
     return String(data.extracted_narration).trim();
   }
   const acc = data.accounting || {};
-  if (acc.narration && String(acc.narration).trim()) return String(acc.narration).trim();
-  if (acc.notes && String(acc.notes).trim()) return String(acc.notes).trim();
+  if (acc.narration && String(acc.narration).trim() && !_isBoilerplateNarration(acc.narration)) return String(acc.narration).trim();
+  if (acc.notes && String(acc.notes).trim() && !_isBoilerplateNarration(acc.notes)) return String(acc.notes).trim();
   return "";
 }
 
@@ -1653,10 +1752,16 @@ function resolveInitialAccNarration(txKey, data, voucherType, partyName) {
   }
   const extNarr = _extractDocNarration(data);
   if (extNarr) return extNarr;
-  if (data && data.proposed_narration && String(data.proposed_narration).trim() && !voucherType && !partyName) {
+  if (data && data.proposed_narration && String(data.proposed_narration).trim() && !_isBoilerplateNarration(data.proposed_narration)) {
     return String(data.proposed_narration).trim();
   }
-  return `${voucherType || ""} - ${partyName || ""}`.trim();
+  const acc = (data && data.accounting) || {};
+  const invRef = acc.voucher_number || acc.reference_number || acc.invoice_number || "";
+  const firstDesc = ((acc.line_items || [])[0] || {}).description || "";
+  const parts = [voucherType || "", partyName || ""].filter(Boolean);
+  if (invRef) parts.push(`Ref: ${invRef}`);
+  if (firstDesc) parts.push(String(firstDesc).slice(0, 60));
+  return parts.join(" | ");
 }
 
 async function prepareSelectedAccounting() {
@@ -1724,12 +1829,23 @@ async function prepareSelectedAccounting() {
     const gstTxt = gstInfo.supply_type && gstInfo.supply_type !== "undetermined"
       ? `GST: ${gstInfo.supply_type} (${gstInfo.company_state_code} -> ${gstInfo.party_state_code})`
       : `GST: ${caps.gst_enabled ? "Enabled (place of supply undetermined)" : "Not configured / N/A"}`;
-    $("accCapabilitiesBar").innerHTML = `<div class="hint"><strong>Tally Capabilities:</strong> ${escapeHtml(invTxt)} • ${escapeHtml(gstTxt)} • Active Voucher Types: ${availVtypes.length}</div>`;
+    const vtypeCountTxt = caps.total_voucher_types_count
+      ? `${availVtypes.length} (of ${caps.total_voucher_types_count} synced from Tally)`
+      : `${availVtypes.length}`;
+    $("accCapabilitiesBar").innerHTML = `<div class="hint"><strong>Tally Capabilities:</strong> ${escapeHtml(invTxt)} • ${escapeHtml(gstTxt)} • Active Voucher Types: ${escapeHtml(vtypeCountTxt)}</div>`;
   }
 
   $("accDate").value = accPreparedData.proposed_date || "";
   $("accParty").value = accPreparedData.proposed_party || "";
   $("accParty").dataset.userSet = ov.party_ledger ? "1" : "";
+  if ($("accPartySelect")) {
+    const partyOpts = (accPreparedData.compatible_ledgers_by_role || {}).party || [];
+    const curParty = $("accParty").value.trim();
+    $("accPartySelect").innerHTML =
+      `<option value="__custom__">${curParty && !partyOpts.includes(curParty) ? escapeHtml(curParty) : "Enter / Custom Ledger"}</option>` +
+      partyOpts.map((l) => `<option value="${escapeHtml(l)}">${escapeHtml(l)}</option>`).join("");
+    $("accPartySelect").value = partyOpts.includes(curParty) ? curParty : "__custom__";
+  }
   $("accRef").value = (accPreparedData.accounting && (accPreparedData.accounting.voucher_number || accPreparedData.accounting.reference_number || accPreparedData.accounting.invoice_number)) || "";
   $("accNarration").dataset.txKey = txKey;
   $("accNarration").value = resolveInitialAccNarration(
@@ -2116,6 +2232,11 @@ async function confirmAccountingReady() {
       is_party_ledger: Boolean(r.is_party_ledger),
       role: r.role || "",
       amount: r.debit > 0 ? -Math.abs(r.debit) : Math.abs(r.credit),
+      explicitly_approved: Boolean(
+        r.is_party_ledger
+        && $("accParty").dataset.userSet === "1"
+        && ((r.mapping || {}).match_status === "MATCHED")
+      ),
     }));
 
   const res = await fetch("/api/accounting/confirm", {
@@ -2379,12 +2500,29 @@ function setupEvents() {
   };
   $("btnSaveCorrections").onclick = () => saveReviewCorrections(false);
   $("btnMarkReviewed").onclick = () => saveReviewCorrections(true);
-  $("btnSendToAccounting").onclick = () => switchScreen("accounting");
+  $("btnSendToAccounting").onclick = () => {
+    if (revBatchId) accBatchId = revBatchId;
+    const curDoc = $("docSelect") ? $("docSelect").value : "";
+    pendingAccTxId = (revBatchId && curDoc) ? `${revBatchId}||${curDoc}` : null;
+    switchScreen("accounting");
+  };
 
   // Accounting events
   $("accTxSelect").onchange = () => { _resetAccOverrides(); prepareSelectedAccounting(); };
   $("accVoucherType").onchange = () => { $("accVoucherType").dataset.userSet = "1"; prepareSelectedAccounting(); };
   $("accParty").onchange = () => { $("accParty").dataset.userSet = "1"; prepareSelectedAccounting(); };
+  if ($("accPartySelect")) {
+    $("accPartySelect").onchange = () => {
+      const picked = $("accPartySelect").value;
+      if (picked && picked !== "__custom__") {
+        $("accParty").value = picked;
+        $("accParty").dataset.userSet = "1";
+        prepareSelectedAccounting();
+      } else {
+        $("accParty").focus();
+      }
+    };
+  }
   $("accDate").oninput = validateAccUiState;
   $("accNarration").oninput = () => {
     const txKey = $("accNarration").dataset.txKey || $("accTxSelect").value;
