@@ -86,16 +86,27 @@ def build_voucher_xml_with_marker(
     final_narration = narration.strip() if use_reference_field else f"{narration.strip()} [ID:{voucher_uid}]".strip()
 
     entries_xml = []
+    clean_ref_bill = reference.strip()
+    is_bill_wise_vtype = voucher_type.strip().lower() in ("purchase", "sales", "debit note", "credit note")
     for e in ledger_entries:
         lname = escape(str(e["ledger_name"]))
         deemed = "Yes" if str(e["is_deemed_positive"]).lower() == "yes" else "No"
         amt = float(e["amount"])
         party_line = "\n              <ISPARTYLEDGER>Yes</ISPARTYLEDGER>" if e.get("is_party_ledger") else ""
+        bill_alloc_xml = ""
+        if e.get("is_party_ledger") and clean_ref_bill and is_bill_wise_vtype:
+            bill_alloc_xml = (
+                f"\n              <BILLALLOCATIONS.LIST>"
+                f"\n                <NAME>{escape(clean_ref_bill)}</NAME>"
+                f"\n                <BILLTYPE>New Ref</BILLTYPE>"
+                f"\n                <AMOUNT>{amt:.2f}</AMOUNT>"
+                f"\n              </BILLALLOCATIONS.LIST>"
+            )
         entries_xml.append(
             f"""            <ALLLEDGERENTRIES.LIST>
               <LEDGERNAME>{lname}</LEDGERNAME>
               <ISDEEMEDPOSITIVE>{deemed}</ISDEEMEDPOSITIVE>{party_line}
-              <AMOUNT>{amt:.2f}</AMOUNT>
+              <AMOUNT>{amt:.2f}</AMOUNT>{bill_alloc_xml}
             </ALLLEDGERENTRIES.LIST>"""
         )
 

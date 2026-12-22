@@ -308,6 +308,31 @@ def test_11_po_amount_bank_and_for_field_suggest_when_checklist_date_precedes_in
     assert ev["score"] >= 65, ev
 
 
+def test_12_party_contact_person_not_treated_as_seller_conflict():
+    checklist = {
+        "document_type": "Material Inward Check List",
+        "fields": [
+            {"original_label": "Invoice No", "generated_key": "invoice_no", "raw_value": "AI/0188/25-26"},
+            {"original_label": "Date", "generated_key": "date", "raw_value": "18/09/2025"},
+            {"original_label": "For", "generated_key": "for", "raw_value": "ACME INDUSTRIES"},
+            {"original_label": "Amount", "generated_key": "amount", "raw_value": "1416.00"},
+        ],
+    }
+    invoice = {
+        "document_type": "Tax Invoice",
+        "fields": [
+            {"original_label": "Company Name", "generated_key": "company_name", "raw_value": "ACME INDUSTRIES"},
+            {"original_label": "Invoice No", "generated_key": "invoice_no", "raw_value": "AI/0188/25-26"},
+            {"original_label": "Dated", "generated_key": "dated", "raw_value": "17/09/2025"},
+            {"original_label": "Party Contact Person", "generated_key": "party_contact_person", "raw_value": "BUYER PRIVATE LIMITED"},
+            {"original_label": "Bill Total", "generated_key": "bill_total", "raw_value": "1416.00"},
+        ],
+    }
+    ev = evaluate_page_pair(extract_linking_signals(checklist), extract_linking_signals(invoice), is_adjacent=True)
+    assert ev["decision"] == "auto_group", ev
+    assert ev["confidence"] == "high", ev
+
+
 if __name__ == "__main__":
     test_1_invoice_plus_inward_checklist()
     test_2_invoice_plus_delivery_note()

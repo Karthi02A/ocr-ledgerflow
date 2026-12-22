@@ -355,3 +355,115 @@ def test_variant_table_headers_products_hsn_units_per_unit_extracted():
     assert res["line_items"][1]["description"] == "ARADUR HY 951"
     assert res["line_items"][1]["quantity"] == "1.000"
     assert res["reconciliation"]["status"] == "matched"
+
+
+def test_single_slab_line_item_tax_propagates_to_cgst_sgst_and_supporting_round_off_not_doubled():
+    doc = {
+        "document_type": "Tax Invoice",
+        "primary_role": "PRIMARY_INVOICE",
+        "supporting_documents": [{"document_type": "Material Inward Check List", "role": "INWARD_CHECKLIST"}],
+        "raw_ocr_text": "TAX INVOICE\nGSTIN: 33AASFA2066J1ZC\nBuyer GSTIN: 33AACCR8740B1ZP",
+        "fields": [
+            {"section": "Header", "original_label": "Company Name", "generated_key": "company_name", "raw_value": "CLIENT CORP", "source_page": 0},
+            {"section": "Check List Details", "original_label": "Less : Rounded Off (-)", "generated_key": "less_rounded_off", "raw_value": "0.24", "source_page": 0},
+            {"section": "Header", "original_label": "Company Name", "generated_key": "company_name", "raw_value": "ACME SUPPLIER", "source_page": 1},
+            {"section": "Header", "original_label": "Invoice Date", "generated_key": "invoice_date", "raw_value": "2025-09-17", "source_page": 1},
+            {"section": "Summary", "original_label": "CGST", "generated_key": "cgst", "raw_value": "108.00", "source_page": 1},
+            {"section": "Summary", "original_label": "SGST", "generated_key": "sgst", "raw_value": "108.00", "source_page": 1},
+            {"section": "Summary", "original_label": "Less : Rounded Off (-)", "generated_key": "less_rounded_off", "raw_value": "0.24", "source_page": 1},
+            {"section": "Summary", "original_label": "Bill Total", "generated_key": "bill_total", "raw_value": "1415.76", "source_page": 1},
+        ],
+        "tables": [
+            {
+                "headers": ["Description", "Qty", "Rate", "Tax", "Amount"],
+                "rows": [["Washer", "30", "40.00", "18 %", "1,200.00"]],
+            }
+        ],
+    }
+    res = interpret_and_validate_accounting(doc, client_company_name="CLIENT CORP", client_company_gstin="33AACCR8740B1ZP")
+    assert res["round_off"] == "-0.24"
+    assert res["seller_gstin"] == "33AASFA2066J1ZC"
+    assert [tl["rate_pct"] for tl in res["tax_lines"]] == ["9.00", "9.00"]
+    assert res["reconciliation"]["status"] == "matched"
+
+
+def test_tax_invoice_no_gst_consolidation_and_bill_allocation_new_ref():
+    """tax_invoice_no is captured, same-ledger multi-HSN GST rows consolidate, and XML emits New Ref bill allocation."""
+    from engine.accounting_prep import prepare_accounting_proposal, generate_voucher_xml_preview
+
+    doc = {
+        "document_type": "Tax Invoice",
+        "fields": [
+            {"section": "Header", "original_label": "Seller Name", "generated_key": "seller_name", "raw_value": "ACME CHEMICALS", "source_page": 1},
+            {"section": "Header", "original_label": "Seller GSTIN", "generated_key": "seller_gstin", "raw_value": "33AAACB1234F1Z5", "source_page": 1},
+            {"section": "Header", "original_label": "Buyer Name", "generated_key": "buyer_name", "raw_value": "CLIENT CORP", "source_page": 1},
+            {"section": "Header", "original_label": "Buyer GSTIN", "generated_key": "buyer_gstin", "raw_value": "33AACCR8740B1ZP", "source_page": 1},
+            {"section": "Check List Details", "original_label": "Order No. & Date", "generated_key": "order_no_and_date", "raw_value": "064/Maint", "source_page": 1},
+            {"section": "Invoice Details", "original_label": "Tax Invoice No.", "generated_key": "tax_invoice_no", "raw_value": "297", "source_page": 1},
+            {"section": "Invoice Details", "original_label": "Tax Invoice Date", "generated_key": "tax_invoice_date", "raw_value": "2025-07-31", "source_page": 1},
+            {"section": "Summary", "original_label": "Sub Total", "generated_key": "sub_total", "raw_value": "4,225.00", "source_page": 1},
+            {"section": "Summary", "original_label": "Total", "generated_key": "total", "raw_value": "4,986.00", "source_page": 1},
+        ],
+        "tables": [
+            {
+                "title": "Tax Summary",
+                "headers": ["HSN/SAC", "Taxable Value", "Central Tax Rate %", "Central Tax Amount", "State Tax Rate %", "State Tax Amount"],
+                "rows": [
+                    ["39073010", "3,125.00", "9%", "281.43", "9%", "281.43"],
+                    ["29212990", "1,100.00", "9%", "99.07", "9%", "99.07"],
+                ],
+            }
+        ],
+    }
+    snap = {
+        "company_name": "CLIENT CORP",
+        "company_gstin": "33AACCR8740B1ZP",
+        "ledgers": [
+            {"ledger_name": "ACME CHEMICALS", "parent_group": "Sundry Creditors", "gstin": "33AAACB1234F1Z5"},
+            {"ledger_name": "Purchase Account", "parent_group": "Purchase Accounts"},
+            {"ledger_name": "Input CGST @ 9%", "parent_group": "Duties & Taxes"},
+            {"ledger_name": "Input SGST @ 9%", "parent_group": "Duties & Taxes"},
+        ],
+        "group_ancestors": {
+            "Sundry Creditors": ["Current Liabilities", "Sundry Creditors"],
+            "Purchase Accounts": ["Purchase Accounts"],
+            "Duties & Taxes": ["Current Liabilities", "Duties & Taxes"],
+        },
+        "voucher_types": [{"name": "Purchase", "parent": "Purchase"}],
+    }
+    prop = prepare_accounting_proposal(
+        batch_id="b_test",
+        file_id="v_test",
+        doc=doc,
+        snapshot=snap,
+        tally_cfg={"client_company_name": "CLIENT CORP", "client_company_gstin": "33AACCR8740B1ZP"},
+        approved_mappings={},
+    )
+    assert prop["accounting"]["voucher_number"] == "297"
+    tax_rows = [r for r in prop["ledger_rows"] if r["role"] == "tax"]
+    assert [(r["ledger"], r["debit"]) for r in tax_rows] == [("Input CGST @ 9%", 380.5), ("Input SGST @ 9%", 380.5)]
+
+    entries = [
+        {
+            "ledger_name": r["ledger"],
+            "is_deemed_positive": "Yes" if r["debit"] > 0 else "No",
+            "amount": -r["debit"] if r["debit"] > 0 else r["credit"],
+            "is_party_ledger": r.get("is_party_ledger", False),
+        }
+        for r in prop["ledger_rows"]
+    ]
+    xml_res = generate_voucher_xml_preview(
+        company_name="CLIENT CORP",
+        source_doc_id="v_test",
+        voucher_type="Purchase",
+        voucher_date="20250731",
+        party_ledger="ACME CHEMICALS",
+        ledger_entries=entries,
+        reference=prop["accounting"]["voucher_number"],
+        narration=prop["proposed_narration"],
+        snapshot=snap,
+    )
+    assert "<BILLALLOCATIONS.LIST>" in xml_res["xml"]
+    assert "<NAME>297</NAME>" in xml_res["xml"]
+    assert "<BILLTYPE>New Ref</BILLTYPE>" in xml_res["xml"]
+

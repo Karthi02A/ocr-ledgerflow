@@ -856,7 +856,12 @@ def _parse_tables(
                     raw_qty = row_map.get("quantity") or row_map.get("qty")
                     if raw_qty in ("", None):
                         for k, v in row_map.items():
-                            if v not in ("", None) and ("qty" in k or "quantity" in k or k.startswith("units_") or "weight" in k) and "rate" not in k and not k.startswith("per_"):
+                            if v not in ("", None) and ("qty" in k or "quantity" in k or "mtrs" in k or "meters" in k or "metres" in k or k.startswith("units_") or "weight" in k) and "rate" not in k and not k.startswith("per_"):
+                                raw_qty = v
+                                break
+                    if raw_qty in ("", None):
+                        for k, v in row_map.items():
+                            if v not in ("", None) and k in ("pcs", "nos", "pieces", "units"):
                                 raw_qty = v
                                 break
                     qty = to_decimal(raw_qty)
@@ -873,10 +878,10 @@ def _parse_tables(
                             qty = to_decimal(mq.group(1))
                             if not parsed_unit and mq.group(2):
                                 parsed_unit = mq.group(2).strip()
-                    rate = to_decimal(row_map.get("rate_per_qty") or row_map.get("rate") or row_map.get("unit_rate"))
+                    rate = to_decimal(row_map.get("rate_per_qty") or row_map.get("rate") or row_map.get("unit_rate") or row_map.get("price") or row_map.get("unit_price"))
                     if rate is None:
                         for k, v in row_map.items():
-                            if v not in ("", None) and "rate" in k and not any(ex in k for ex in ("tax_rate", "gst_rate", "cgst", "sgst", "igst", "cess", "disc")):
+                            if v not in ("", None) and ("rate" in k or "price" in k) and not any(ex in k for ex in ("tax_rate", "gst_rate", "cgst", "sgst", "igst", "cess", "disc", "incl", "total")):
                                 cand_r = to_decimal(v)
                                 if cand_r is not None:
                                     rate = cand_r
@@ -888,7 +893,9 @@ def _parse_tables(
                             if v not in ("", None) and ("hsn" in k or "sac" in k):
                                 hsn = str(v).strip()
                                 break
-                    tax_pct = _extract_rate_pct(str(row_map.get("gst_rate") or row_map.get("tax_rate") or ""))
+                    tax_pct = _extract_rate_pct(
+                        str(row_map.get("gst_rate") or row_map.get("tax_rate") or row_map.get("tax") or row_map.get("gst") or "")
+                    )
                     # Skip unlabeled subtotal/summary rows that only carry a trailing amount
                     if not desc and not hsn and qty is None and rate is None:
                         continue
@@ -981,8 +988,9 @@ def _merge_tax_sources(tbl_taxes: list[TaxLine], field_taxes: list[TaxLine]) -> 
 
 
 def _strip_ocr_annotations(val: str) -> str:
-    """Remove bracketed OCR placeholders like [signature present] or [rubber stamp present]."""
+    """Remove bracketed OCR placeholders and trailing signatory labels from party names."""
     cleaned = re.sub(r"\[[^\]]*\]", " ", val or "")
+    cleaned = re.sub(r"(?:\s*[-,|]?\s*\bAuthori[sz]ed\s+Signatory\b\.?)+\s*$", "", cleaned, flags=re.IGNORECASE)
     return re.sub(r"\s+", " ", cleaned).strip(" ,;-")
 
 
@@ -1255,6 +1263,7 @@ def interpret_and_validate_accounting(
     field_subtotal: Optional[Decimal] = None
     field_total: Optional[Decimal] = None
     field_round_off: Optional[Decimal] = None
+    supporting_round_off: Optional[Decimal] = None
     field_taxes: list[TaxLine] = []
     field_charges: list[ChargeOrDiscount] = []
     field_discounts: list[ChargeOrDiscount] = []
@@ -1288,7 +1297,22 @@ def interpret_and_validate_accounting(
                     })
             continue
 
-        if gkey in ("invoice_no", "invoice_number", "voucher_no", "voucher_number", "bill_no", "bill_number", "receipt_no"):
+        if gkey in (
+            "invoice_no",
+            "invoice_number",
+            "tax_invoice_no",
+            "tax_invoice_number",
+            "gst_invoice_no",
+            "gst_invoice_number",
+            "inv_no",
+            "inv_number",
+            "voucher_no",
+            "voucher_number",
+            "bill_no",
+            "bill_number",
+            "receipt_no",
+            "cash_memo_no",
+        ):
             if not voucher_number or not is_supporting_block:
                 if not voucher_number:
                     voucher_number = val
@@ -1368,7 +1392,11 @@ def interpret_and_validate_accounting(
             if d is not None:
                 if d > Decimal("0.00") and _is_negative_round_off_label(str(fld.get("original_label") or ""), gkey):
                     d = -d
-                field_round_off = (field_round_off or Decimal("0.00")) + d
+                if is_supporting_block:
+                    if supporting_round_off is None:
+                        supporting_round_off = d
+                elif field_round_off is None:
+                    field_round_off = d
             continue
 
         cd_kind = _classify_charge_or_discount(gkey.replace("_", " "))
@@ -1422,9 +1450,32 @@ def interpret_and_validate_accounting(
     line_items, tbl_taxes, tbl_charges, tbl_discounts, tbl_round_off, tbl_subtotal, tbl_total = _parse_tables(tables)
 
     tax_lines = _merge_tax_sources(tbl_taxes, field_taxes)
+    # Propagate uniform single-slab line-item tax rate onto TaxLines missing explicit rate_pct
+    distinct_item_slabs = {li.tax_rate_pct for li in line_items if li.tax_rate_pct is not None and li.tax_rate_pct > Decimal("0")}
+    if len(distinct_item_slabs) == 1 and tax_lines:
+        slab = next(iter(distinct_item_slabs))
+        has_intra = any(t.tax_type in ("CGST", "SGST", "UTGST") for t in tax_lines)
+        has_igst = any(t.tax_type == "IGST" for t in tax_lines)
+        for tl in tax_lines:
+            if tl.rate_pct is None:
+                if tl.tax_type in ("CGST", "SGST", "UTGST") and has_intra and not has_igst:
+                    tl.rate_pct = q2(slab / Decimal("2"))
+                elif tl.tax_type == "IGST" and has_igst and not has_intra:
+                    tl.rate_pct = q2(slab)
+
+    # Fallback: extract non-buyer seller GSTIN from raw_text if absent from structured fields
+    if not seller_gstin and not generic_gstin and raw_text:
+        for gm in re.finditer(r"\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b", raw_text.upper()):
+            g_cand = gm.group(0)
+            if g_cand != (buyer_gstin or "").upper() and g_cand != (c_gstin or "").upper():
+                if validate_gstin_structure(g_cand).is_structurally_valid:
+                    seller_gstin = g_cand
+                    break
+
     charges = tbl_charges + field_charges
     discounts = tbl_discounts + field_discounts
-    round_off = q2((tbl_round_off or Decimal("0.00")) + (field_round_off or Decimal("0.00")))
+    eff_field_ro = field_round_off if field_round_off is not None else supporting_round_off
+    round_off = q2((tbl_round_off or Decimal("0.00")) + (eff_field_ro or Decimal("0.00")))
 
     total_tax = q2(sum((t.amount for t in tax_lines), Decimal("0.00")))
     total_charges = q2(sum((c.amount for c in charges), Decimal("0.00")))
@@ -1535,7 +1586,9 @@ def interpret_and_validate_accounting(
     if seller_name and not has_explicit_seller_field and raw_text:
         s_low = seller_name.strip().lower()
         for m_for in re.finditer(r"(?im)^\s*for\s+([A-Z][A-Za-z0-9&.,' \-]{3,60})\s*$", raw_text):
-            cand_full = m_for.group(1).strip()
+            cand_full = _strip_ocr_annotations(m_for.group(1))
+            if not cand_full:
+                continue
             c_low = cand_full.lower()
             if (
                 len(cand_full) > len(seller_name.strip())

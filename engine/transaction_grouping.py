@@ -298,7 +298,7 @@ def extract_linking_signals(page_doc: dict[str, Any], role: Optional[str] = None
                 buyer_name = val
         else:
             if not party_name and any(w in lbl for w in ("supplier", "vendor", "seller", "party", "paid to", "received from")):
-                if "gstin" not in lbl and "address" not in lbl and "phone" not in lbl and "ref" not in lbl:
+                if not any(ex in lbl for ex in ("gstin", "address", "phone", "mobile", "email", "ref", "contact", "person")):
                     party_name = val
             if not fallback_company_name and key in ("company_name", "issuer_name", "organization_name"):
                 fallback_company_name = val

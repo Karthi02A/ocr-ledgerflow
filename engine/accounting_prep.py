@@ -542,6 +542,9 @@ _NARRATION_BOILERPLATE_MARKERS = (
     "e.&o.e",
     "e&oe",
     "see overleaf",
+    "received on ",
+    "material received",
+    "checked by ",
 )
 
 
@@ -1240,6 +1243,25 @@ def prepare_accounting_proposal(
                 "Transaction direction is Unknown: configure Client Company Name / GSTIN in Settings "
                 "(or select a controlled Voucher Type override) before mapping accounting ledgers."
             )
+
+    # Consolidate multi-HSN tax rows that resolve to the same Tally tax ledger & Dr/Cr side
+    consolidated_rows: list[dict[str, Any]] = []
+    tax_merge_idx: dict[tuple[str, str, str], int] = {}
+    for row in ledger_rows:
+        m = row.get("mapping") or {}
+        lname = str(row.get("ledger") or "").strip()
+        m_status = str(m.get("match_status") or "")
+        side_key = "dr" if float(row.get("debit") or 0) > 0 else "cr"
+        if row.get("role") == "tax" and lname and m_status == "MATCHED":
+            tkey = (lname, side_key, m_status)
+            if tkey in tax_merge_idx:
+                prev = consolidated_rows[tax_merge_idx[tkey]]
+                prev["debit"] = float(q2(Decimal(str(prev["debit"])) + Decimal(str(row["debit"]))))
+                prev["credit"] = float(q2(Decimal(str(prev["credit"])) + Decimal(str(row["credit"]))))
+                continue
+            tax_merge_idx[tkey] = len(consolidated_rows)
+        consolidated_rows.append(row)
+    ledger_rows = consolidated_rows
 
     dr_dec = q2(sum((q2(to_decimal(r["debit"]) or Decimal("0.00")) for r in ledger_rows), Decimal("0.00")))
     cr_dec = q2(sum((q2(to_decimal(r["credit"]) or Decimal("0.00")) for r in ledger_rows), Decimal("0.00")))
