@@ -511,3 +511,32 @@ def test_gstin_ocr_repair_suggestion_dedup_and_narration_override():
     )
     assert prop_override["proposed_narration"] == "Custom accountant narration"
 
+
+def test_separate_tax_rate_and_tax_amount_fields_resolve_rate_pct():
+    """Separate OCR fields like 'Add : CGST Rate = 9.00 %' and 'Add : CGST Amount = 985.05' must pair cleanly."""
+    from engine.accounting import interpret_and_validate_accounting
+
+    doc = {
+        "document_type": "Tax Invoice",
+        "fields": [
+            {"section": "Header", "original_label": "Company Name", "generated_key": "company_name", "raw_value": "ACME ELECTRICALS", "source_page": 1},
+            {"section": "Header", "original_label": "GSTIN", "generated_key": "gstin", "raw_value": "33ADLPR8314G1ZF", "source_page": 1},
+            {"section": "Header", "original_label": "Buyer Name", "generated_key": "buyer_name", "raw_value": "CLIENT CORP", "source_page": 1},
+            {"section": "Invoice Details", "original_label": "Invoice No.", "generated_key": "invoice_no", "raw_value": "INV-99", "source_page": 1},
+            {"section": "Invoice Details", "original_label": "Dated", "generated_key": "dated", "raw_value": "2025-04-02", "source_page": 1},
+            {"section": "Summary", "original_label": "Add : CGST Rate", "generated_key": "add_cgst_rate", "raw_value": "9.00 %", "source_page": 1},
+            {"section": "Summary", "original_label": "Add : CGST Amount", "generated_key": "add_cgst_amount", "raw_value": "985.05", "source_page": 1},
+            {"section": "Summary", "original_label": "Add : SGST Amount", "generated_key": "add_sgst_amount", "raw_value": "985.05", "source_page": 1},
+            {"section": "Summary", "original_label": "Add : SGST Rate", "generated_key": "add_sgst_rate", "raw_value": "9.00 %", "source_page": 1},
+            {"section": "Summary", "original_label": "Total", "generated_key": "total", "raw_value": "12915.10", "source_page": 1},
+        ],
+        "tables": [
+            {"headers": ["Description", "Qty", "Rate", "Amount"], "rows": [["Wire", "1", "10945.00", "10945.00"]]}
+        ],
+    }
+    res = interpret_and_validate_accounting(doc, client_company_name="CLIENT CORP", client_company_gstin="33AACCR8740B1ZP")
+    assert [(tl["tax_type"], tl["rate_pct"], tl["amount"]) for tl in res["tax_lines"]] == [
+        ("CGST", "9.00", "985.05"),
+        ("SGST", "9.00", "985.05"),
+    ]
+

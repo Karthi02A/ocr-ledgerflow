@@ -1319,6 +1319,7 @@ def interpret_and_validate_accounting(
     field_round_off: Optional[Decimal] = None
     supporting_round_off: Optional[Decimal] = None
     field_taxes: list[TaxLine] = []
+    field_tax_rates: dict[str, Decimal] = {}
     field_charges: list[ChargeOrDiscount] = []
     field_discounts: list[ChargeOrDiscount] = []
     errors: list[str] = []
@@ -1465,13 +1466,20 @@ def interpret_and_validate_accounting(
             continue
 
         ttype = _detect_tax_type(str(fld.get("original_label") or gkey.replace("_", " ")))
-        if ttype and "%" not in val:
+        if ttype:
+            orig_tax_lbl = str(fld.get("original_label") or "")
+            is_rate_only_field = ("%" in val) or any(w in gkey.split("_") for w in ("rate", "pct", "percentage")) or "rate" in orig_tax_lbl.lower()
+            if is_rate_only_field:
+                r_pct = _extract_rate_pct(val) or to_decimal(val)
+                if r_pct is not None and Decimal("0") < r_pct <= Decimal("28"):
+                    field_tax_rates.setdefault(ttype, q2(r_pct))
+                continue
             d = to_decimal(val)
             if d is not None:
                 field_taxes.append(
                     TaxLine(
                         tax_type=ttype,
-                        rate_pct=_extract_rate_pct(str(fld.get("original_label") or "")),
+                        rate_pct=_extract_rate_pct(orig_tax_lbl) or field_tax_rates.get(ttype),
                         amount=q2(d),
                     )
                 )
@@ -1503,6 +1511,9 @@ def interpret_and_validate_accounting(
 
     line_items, tbl_taxes, tbl_charges, tbl_discounts, tbl_round_off, tbl_subtotal, tbl_total = _parse_tables(tables)
 
+    for ft in field_taxes:
+        if ft.rate_pct is None and ft.tax_type in field_tax_rates:
+            ft.rate_pct = field_tax_rates[ft.tax_type]
     tax_lines = _merge_tax_sources(tbl_taxes, field_taxes)
     # Propagate uniform single-slab line-item tax rate onto TaxLines missing explicit rate_pct
     distinct_item_slabs = {li.tax_rate_pct for li in line_items if li.tax_rate_pct is not None and li.tax_rate_pct > Decimal("0")}
