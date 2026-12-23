@@ -886,6 +886,7 @@ def prepare_accounting_proposal(
     voucher_type_override: Optional[str] = None,
     party_ledger_override: Optional[str] = None,
     counter_ledger_override: Optional[str] = None,
+    narration_override: Optional[str] = None,
     date_decision: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """
@@ -1377,18 +1378,23 @@ def prepare_accounting_proposal(
 
     extracted_narration = _extract_narration_from_doc(doc_for_acc, interp)
     inv_ref = str(interp.get("voucher_number") or interp.get("reference_number") or "").strip()
+    line_items_list = interp.get("line_items") or []
     first_item_desc = ""
-    if interp.get("line_items"):
-        desc_lines = str((interp["line_items"][0] or {}).get("description") or "").splitlines()
+    if line_items_list:
+        desc_lines = str((line_items_list[0] or {}).get("description") or "").splitlines()
         first_item_desc = desc_lines[0].strip() if desc_lines else ""
     base_narr = f"{vtype} - {party_raw}".strip() if party_raw else str(vtype or "").strip()
     extra_parts = [base_narr] if base_narr else []
     if inv_ref:
         extra_parts.append(f"Ref: {inv_ref}")
     if first_item_desc:
-        extra_parts.append(first_item_desc[:60])
+        item_label = first_item_desc[:50] if len(line_items_list) > 1 else first_item_desc[:60]
+        if len(line_items_list) > 1:
+            item_label = f"{item_label} (+{len(line_items_list) - 1} more)"
+        extra_parts.append(item_label)
     fallback_narration = " | ".join(extra_parts)
-    proposed_narration = extracted_narration or fallback_narration
+    clean_narr_override = (narration_override or "").strip()
+    proposed_narration = clean_narr_override or extracted_narration or fallback_narration
     tally_capabilities = get_tally_capabilities(snapshot, vtype, has_tax_lines=bool(tax_lines))
     stock_item_rows = _map_extracted_line_items(interp, snapshot)
 

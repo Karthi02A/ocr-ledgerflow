@@ -1750,11 +1750,15 @@ function resolveInitialAccNarration(txKey, data, voucherType, partyName) {
   if (txKey && Object.prototype.hasOwnProperty.call(accUserNarrations, txKey)) {
     return accUserNarrations[txKey];
   }
-  const extNarr = _extractDocNarration(data);
-  if (extNarr) return extNarr;
+  const savedNarr = data && data.saved_overrides && data.saved_overrides.narration;
+  if (savedNarr && String(savedNarr).trim()) {
+    return String(savedNarr).trim();
+  }
   if (data && data.proposed_narration && String(data.proposed_narration).trim() && !_isBoilerplateNarration(data.proposed_narration)) {
     return String(data.proposed_narration).trim();
   }
+  const extNarr = _extractDocNarration(data);
+  if (extNarr) return extNarr;
   const acc = (data && data.accounting) || {};
   const invRef = acc.voucher_number || acc.reference_number || acc.invoice_number || "";
   const firstDesc = ((acc.line_items || [])[0] || {}).description || "";
@@ -1780,6 +1784,7 @@ async function prepareSelectedAccounting() {
       voucher_type_override: $("accVoucherType").dataset.userSet ? $("accVoucherType").value : null,
       party_ledger_override: $("accParty").dataset.userSet ? $("accParty").value : null,
       counter_ledger_override: counterEl && counterEl.dataset.userSet ? counterEl.value : null,
+      narration_override: $("accNarration") && $("accNarration").dataset.userSet ? $("accNarration").value.trim() : null,
     }),
   });
   if (!res.ok) {
@@ -1848,6 +1853,7 @@ async function prepareSelectedAccounting() {
   }
   $("accRef").value = (accPreparedData.accounting && (accPreparedData.accounting.voucher_number || accPreparedData.accounting.reference_number || accPreparedData.accounting.invoice_number)) || "";
   $("accNarration").dataset.txKey = txKey;
+  $("accNarration").dataset.userSet = ov.narration ? "1" : "";
   $("accNarration").value = resolveInitialAccNarration(
     txKey,
     accPreparedData,
@@ -2526,7 +2532,11 @@ function setupEvents() {
   $("accDate").oninput = validateAccUiState;
   $("accNarration").oninput = () => {
     const txKey = $("accNarration").dataset.txKey || $("accTxSelect").value;
+    $("accNarration").dataset.userSet = "1";
     if (txKey) accUserNarrations[txKey] = $("accNarration").value;
+  };
+  $("accNarration").onchange = () => {
+    if ($("accTxSelect").value) prepareSelectedAccounting();
   };
   if ($("accCounterSelect")) {
     $("accCounterSelect").onchange = () => {

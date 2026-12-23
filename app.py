@@ -1049,6 +1049,7 @@ class AccountingPreparePayload(BaseModel):
     voucher_type_override: Optional[str] = None
     party_ledger_override: Optional[str] = None
     counter_ledger_override: Optional[str] = None
+    narration_override: Optional[str] = None
     confirmed_governing_date: Optional[str] = None
     date_decision_role: Optional[str] = None
     date_decision_reason: Optional[str] = None
@@ -1460,6 +1461,7 @@ async def api_accounting_prepare(payload: AccountingPreparePayload):
         ("voucher_type_override", payload.voucher_type_override),
         ("party_ledger_override", payload.party_ledger_override),
         ("counter_ledger_override", payload.counter_ledger_override),
+        ("narration_override", payload.narration_override),
     ):
         if incoming is not None:
             clean_val = str(incoming).strip()
@@ -1496,6 +1498,7 @@ async def api_accounting_prepare(payload: AccountingPreparePayload):
     eff_vtype = draft.get("voucher_type_override")
     eff_party = draft.get("party_ledger_override")
     eff_counter = draft.get("counter_ledger_override")
+    eff_narration = draft.get("narration_override")
     eff_date_decision = draft.get("date_decision") if isinstance(draft.get("date_decision"), dict) else None
 
     proposal = prepare_accounting_proposal(
@@ -1508,12 +1511,14 @@ async def api_accounting_prepare(payload: AccountingPreparePayload):
         voucher_type_override=eff_vtype,
         party_ledger_override=eff_party,
         counter_ledger_override=eff_counter,
+        narration_override=eff_narration,
         date_decision=eff_date_decision,
     )
     proposal["saved_overrides"] = {
         "voucher_type": eff_vtype or "",
         "party_ledger": eff_party or "",
         "counter_ledger": eff_counter or "",
+        "narration": eff_narration or "",
     }
     proposal["require_review_before_accounting"] = require_review
     proposal["review_gate_ok"] = True

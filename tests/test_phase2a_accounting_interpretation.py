@@ -467,3 +467,47 @@ def test_tax_invoice_no_gst_consolidation_and_bill_allocation_new_ref():
     assert "<NAME>297</NAME>" in xml_res["xml"]
     assert "<BILLTYPE>New Ref</BILLTYPE>" in xml_res["xml"]
 
+
+def test_gstin_ocr_repair_suggestion_dedup_and_narration_override():
+    """Near-OCR GSTIN variants deduplicate, suggest unique checksum-valid GSTIN, and narration_override persists."""
+    from engine.accounting import interpret_and_validate_accounting
+    from engine.accounting_prep import prepare_accounting_proposal
+
+    doc = {
+        "document_type": "Tax Invoice",
+        "primary_role": "PRIMARY_INVOICE",
+        "supporting_documents": [{"document_type": "Material Inward Check List", "role": "INWARD_CHECKLIST"}],
+        "fields": [
+            {"section": "Header", "original_label": "Seller Name", "generated_key": "seller_name", "raw_value": "ACME ELECTRICALS", "source_role": "PRIMARY_INVOICE"},
+            {"section": "Header", "original_label": "GSTIN", "generated_key": "gstin", "raw_value": "33ADLPR9314G1ZF", "source_role": "PRIMARY_INVOICE"},
+            {"section": "Header", "original_label": "GSTIN", "generated_key": "gstin", "raw_value": "33ADLPR0314G1ZF", "source_role": "INWARD_CHECKLIST"},
+            {"section": "Header", "original_label": "Buyer Name", "generated_key": "buyer_name", "raw_value": "CLIENT CORP", "source_role": "PRIMARY_INVOICE"},
+            {"section": "Header", "original_label": "Buyer GSTIN", "generated_key": "buyer_gstin", "raw_value": "33AACCR8740B1ZP", "source_role": "PRIMARY_INVOICE"},
+            {"section": "Invoice Details", "original_label": "Invoice No.", "generated_key": "invoice_no", "raw_value": "GRE8/00029/2526", "source_role": "PRIMARY_INVOICE"},
+            {"section": "Invoice Details", "original_label": "Dated", "generated_key": "dated", "raw_value": "2025-04-02", "source_role": "PRIMARY_INVOICE"},
+            {"section": "Summary", "original_label": "Sub Total", "generated_key": "sub_total", "raw_value": "1000.00", "source_role": "PRIMARY_INVOICE"},
+            {"section": "Summary", "original_label": "Total", "generated_key": "total", "raw_value": "1000.00", "source_role": "PRIMARY_INVOICE"},
+        ],
+        "tables": [
+            {"headers": ["Description", "Qty", "Rate", "Amount"], "rows": [["Wire A", "1", "600.00", "600.00"], ["Wire B", "1", "400.00", "400.00"]]}
+        ],
+    }
+    res = interpret_and_validate_accounting(doc, client_company_name="CLIENT CORP", client_company_gstin="33AACCR8740B1ZP")
+    gstin_errs = [e for e in res["validation_errors"] if "Invalid GSTIN structure" in e]
+    assert len(gstin_errs) == 1
+    assert "33ADLPR8314G1ZF" in gstin_errs[0]
+
+    prop_default = prepare_accounting_proposal(
+        batch_id="b_test", file_id="v_test", doc=doc, snapshot=None,
+        tally_cfg={"client_company_name": "CLIENT CORP", "client_company_gstin": "33AACCR8740B1ZP"},
+        approved_mappings={},
+    )
+    assert "(+1 more)" in prop_default["proposed_narration"]
+
+    prop_override = prepare_accounting_proposal(
+        batch_id="b_test", file_id="v_test", doc=doc, snapshot=None,
+        tally_cfg={"client_company_name": "CLIENT CORP", "client_company_gstin": "33AACCR8740B1ZP"},
+        approved_mappings={}, narration_override="Custom accountant narration",
+    )
+    assert prop_override["proposed_narration"] == "Custom accountant narration"
+

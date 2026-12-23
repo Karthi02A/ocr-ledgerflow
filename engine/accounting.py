@@ -269,6 +269,60 @@ def validate_gstin_structure(gstin: str) -> GSTINValidation:
     )
 
 
+_GSTIN_OCR_CONFUSIONS: dict[str, tuple[str, ...]] = {
+    "8": ("9", "0", "6", "B", "3"),
+    "9": ("8", "0", "3"),
+    "0": ("8", "9", "O", "D", "Q"),
+    "O": ("0", "D", "Q"),
+    "D": ("0", "O"),
+    "Q": ("0", "O"),
+    "6": ("8", "5", "G"),
+    "B": ("8", "3"),
+    "1": ("I", "L", "7"),
+    "I": ("1", "L"),
+    "L": ("1", "I"),
+    "7": ("1",),
+    "5": ("S", "6"),
+    "S": ("5",),
+    "2": ("Z",),
+    "Z": ("2",),
+    "4": ("A",),
+    "A": ("4",),
+}
+
+
+def _suggest_valid_gstin_ocr_repair(gstin: str) -> str:
+    """Return a unique 1-char OCR-confusable checksum-valid GSTIN suggestion, if any."""
+    code = (gstin or "").strip().upper()
+    if len(code) != 15:
+        return ""
+    valid_cands: set[str] = set()
+    for idx, ch in enumerate(code):
+        for rep in _GSTIN_OCR_CONFUSIONS.get(ch, ()):
+            cand = code[:idx] + rep + code[idx + 1:]
+            if validate_gstin_structure(cand).is_structurally_valid:
+                valid_cands.add(cand)
+    return next(iter(valid_cands)) if len(valid_cands) == 1 else ""
+
+
+def _pick_preferred_gstin(existing: str, candidate: str) -> str:
+    """Prefer a checksum-valid GSTIN over an OCR-malformed one."""
+    if not existing:
+        return candidate
+    if not candidate or existing == candidate:
+        return existing
+    if not validate_gstin_structure(existing).is_structurally_valid and validate_gstin_structure(candidate).is_structurally_valid:
+        return candidate
+    return existing
+
+
+def _is_near_gstin_ocr_variant(a: str, b: str) -> bool:
+    """True when two 15-char GSTINs differ in at most 2 positions (OCR digit/letter misreads)."""
+    if not a or not b or len(a) != 15 or len(b) != 15:
+        return False
+    return sum(1 for x, y in zip(a, b) if x != y) <= 2
+
+
 def _flatten_doc(extracted_doc: Optional[dict[str, Any]]) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], str]:
     """Read-only extraction of document_type, fields, tables, and raw_text without mutating input."""
     if not extracted_doc or not isinstance(extracted_doc, dict):
@@ -1339,13 +1393,13 @@ def interpret_and_validate_accounting(
         if "gstin" in gkey:
             g_up = val.upper()
             if is_buyer_sec or "buyer" in gkey or "customer" in gkey:
-                buyer_gstin = buyer_gstin or g_up
+                buyer_gstin = _pick_preferred_gstin(buyer_gstin, g_up)
             elif "seller" in sec or "supplier" in sec or "seller" in gkey or "supplier" in gkey:
-                seller_gstin = seller_gstin or g_up
+                seller_gstin = _pick_preferred_gstin(seller_gstin, g_up)
             elif not is_supporting_block and ("header" in sec or not generic_gstin):
-                seller_gstin = seller_gstin or g_up
+                seller_gstin = _pick_preferred_gstin(seller_gstin, g_up)
             else:
-                generic_gstin = generic_gstin or g_up
+                generic_gstin = _pick_preferred_gstin(generic_gstin, g_up)
             continue
 
         if any(w in gkey for w in ("party", "paid_to", "received_from", "payee")) and not any(
@@ -1493,13 +1547,23 @@ def interpret_and_validate_accounting(
     if total_amount is not None:
         total_amount = q2(total_amount)
 
+    # Deduplicate OCR-corrupted generic_gstin when it is just a near-OCR variant of seller_gstin
+    if generic_gstin and seller_gstin and generic_gstin != seller_gstin and _is_near_gstin_ocr_variant(seller_gstin, generic_gstin):
+        if validate_gstin_structure(seller_gstin).is_structurally_valid or not validate_gstin_structure(generic_gstin).is_structurally_valid:
+            generic_gstin = ""
+        elif validate_gstin_structure(generic_gstin).is_structurally_valid:
+            seller_gstin = generic_gstin
+            generic_gstin = ""
+
     # Validate GSTINs structurally (separate from GST eligibility)
     gstin_validations: list[GSTINValidation] = []
     for g in {x for x in (seller_gstin, buyer_gstin, generic_gstin) if x}:
         gv = validate_gstin_structure(g)
         gstin_validations.append(gv)
         if not gv.is_structurally_valid:
-            errors.append(f"Invalid GSTIN structure ({gv.gstin}): {gv.reason}")
+            sug = _suggest_valid_gstin_ocr_repair(gv.gstin)
+            sug_note = f" (Suggested valid GSTIN: {sug} — verify & update in Extraction & Review)" if sug else ""
+            errors.append(f"Invalid GSTIN structure ({gv.gstin}): {gv.reason}{sug_note}")
 
     # Select best amount_in_words candidate: explicit bill/chargeable total over generic 'Amount (in words)'
     if amount_in_words_candidates:

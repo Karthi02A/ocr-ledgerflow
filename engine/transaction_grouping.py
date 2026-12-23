@@ -434,8 +434,8 @@ def _parties_conflict(sig_a: dict[str, Any], sig_b: dict[str, Any]) -> bool:
     names_match = _parties_overlap(na, nb)
     ga, gb = sig_a.get("party_gstin", ""), sig_b.get("party_gstin", "")
     if ga and gb and ga != gb:
-        # Allow minor 1-2 char OCR typo in GSTIN when seller name strongly agrees
-        if names_match and _edit_distance_le(ga, gb, max_dist=2) <= 2:
+        # Allow minor 1-2 char OCR typo in GSTIN when seller name agrees or one page lacks seller name
+        if (names_match or not na or not nb) and _edit_distance_le(ga, gb, max_dist=2) <= 2:
             return False
         return True
     if na and nb:
@@ -471,7 +471,8 @@ def evaluate_page_pair(
     same_party = bool(
         (sig_a.get("party_gstin") and sig_b.get("party_gstin") and (
             sig_a["party_gstin"] == sig_b["party_gstin"]
-            or (_parties_overlap(sig_a.get("party_name_norm", ""), sig_b.get("party_name_norm", ""))
+            or ((not sig_a.get("party_name_norm") or not sig_b.get("party_name_norm")
+                 or _parties_overlap(sig_a.get("party_name_norm", ""), sig_b.get("party_name_norm", "")))
                 and _edit_distance_le(sig_a["party_gstin"], sig_b["party_gstin"], max_dist=2) <= 2)
         ))
         or (sig_a.get("party_pan") and sig_a["party_pan"] == sig_b.get("party_pan"))

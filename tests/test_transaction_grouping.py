@@ -333,6 +333,32 @@ def test_12_party_contact_person_not_treated_as_seller_conflict():
     assert ev["confidence"] == "high", ev
 
 
+def test_13_ocr_gstin_typo_when_checklist_lacks_party_name_auto_groups():
+    """1-char OCR GSTIN typo between primary invoice and supporting checklist must not block grouping."""
+    invoice = {
+        "document_type": "Tax Invoice",
+        "fields": [
+            {"original_label": "Company Name", "generated_key": "company_name", "raw_value": "ACME ELECTRICALS"},
+            {"original_label": "GSTIN", "generated_key": "gstin", "raw_value": "33ADLPR9314G1ZF"},
+            {"original_label": "Invoice No.", "generated_key": "invoice_no", "raw_value": "GRE8/00029/2526"},
+            {"original_label": "Dated", "generated_key": "dated", "raw_value": "02-04-2025"},
+            {"original_label": "GRAND TOTAL", "generated_key": "grand_total", "raw_value": "12,915.00"},
+        ],
+    }
+    checklist = {
+        "document_type": "Tax Invoice / Material Inward Check List",
+        "fields": [
+            {"original_label": "Company Name", "generated_key": "company_name", "raw_value": "ACME ELECTRICALS"},
+            {"original_label": "GSTIN", "generated_key": "gstin", "raw_value": "33ADLPR0314G1ZF"},
+            {"original_label": "Invoice No.", "generated_key": "invoice_no", "raw_value": "GRE8/00029/2526"},
+            {"original_label": "Date", "generated_key": "date", "raw_value": "02-04-2025"},
+        ],
+    }
+    ev = evaluate_page_pair(extract_linking_signals(invoice), extract_linking_signals(checklist), is_adjacent=True)
+    assert ev["decision"] == "auto_group", ev
+    assert ev["confidence"] == "high", ev
+
+
 if __name__ == "__main__":
     test_1_invoice_plus_inward_checklist()
     test_2_invoice_plus_delivery_note()
