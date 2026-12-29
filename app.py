@@ -77,6 +77,7 @@ from engine.accounting_prep import (
     create_tally_ledger,
     create_tally_stock_item,
     evaluate_transaction_review_status,
+    enrich_ledger_entries_with_descriptions,
     generate_voucher_xml_preview,
     prepare_accounting_proposal,
     validate_and_save_manual_mapping,
@@ -95,6 +96,7 @@ from idempotency import (  # noqa: E402
     query_daybook_vouchers,
     recover_uncertain,
     submit_voucher_idempotent,
+    unlock_deleted_voucher,
 )
 from ledger_mapper import (  # noqa: E402
     DEFAULT_APPROVED_PATH as TALLY_APPROVED_MAPPINGS_PATH,
@@ -1582,6 +1584,7 @@ async def api_accounting_xml_preview(payload: AccountingConfirmPayload):
     draft = _load_json_file(ACCOUNTING_DRAFTS_DIR / f"{safe_bid}__{safe_fid}.json", {})
     date_decision = draft.get("date_decision") if isinstance(draft, dict) and isinstance(draft.get("date_decision"), dict) else None
     date_conflict = False
+    ledger_entries_for_xml = payload.ledger_entries
     if res and res.get("extracted"):
         doc = res.get("corrected_extracted") or res.get("extracted")
         chk = prepare_accounting_proposal(
@@ -1595,6 +1598,11 @@ async def api_accounting_xml_preview(payload: AccountingConfirmPayload):
             date_decision=date_decision,
         )
         date_conflict = bool(chk.get("date_conflict_requires_decision"))
+        ledger_entries_for_xml = enrich_ledger_entries_with_descriptions(
+            payload.ledger_entries,
+            chk.get("ledger_rows"),
+            inventory_entries=payload.inventory_entries or None,
+        )
     try:
         preview = generate_voucher_xml_preview(
             company_name=comp,
@@ -1602,7 +1610,7 @@ async def api_accounting_xml_preview(payload: AccountingConfirmPayload):
             voucher_type=payload.voucher_type,
             voucher_date=payload.voucher_date,
             party_ledger=payload.party_ledger,
-            ledger_entries=payload.ledger_entries,
+            ledger_entries=ledger_entries_for_xml,
             reference=payload.reference,
             narration=payload.narration,
             snapshot=snap,
@@ -1661,6 +1669,30 @@ async def api_accounting_confirm(payload: AccountingConfirmPayload):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     comp = (snap or {}).get("company_name") or tally_cfg.get("company_name") or "Voucher OCR Demo"
+    ledger_entries_for_xml = payload.ledger_entries
+    if not validated.get("inventory_entries") and res and res.get("extracted"):
+        has_any_desc = any(
+            bool([str(d).strip() for d in (e.get("descriptions") or e.get("user_descriptions") or []) if str(d or "").strip()])
+            for e in payload.ledger_entries
+            if not e.get("is_party_ledger")
+        )
+        if not has_any_desc:
+            doc = res.get("corrected_extracted") or res.get("extracted")
+            chk = prepare_accounting_proposal(
+                batch_id=safe_bid,
+                file_id=safe_fid,
+                doc=doc,
+                snapshot=snap,
+                tally_cfg=tally_cfg,
+                approved_mappings=load_approved_mappings(TALLY_APPROVED_MAPPINGS_PATH),
+                voucher_type_override=validated["voucher_type"],
+                date_decision=validated.get("date_decision"),
+            )
+            ledger_entries_for_xml = enrich_ledger_entries_with_descriptions(
+                payload.ledger_entries,
+                chk.get("ledger_rows"),
+                inventory_entries=None,
+            )
     try:
         approved_preview = generate_voucher_xml_preview(
             company_name=comp,
@@ -1668,7 +1700,7 @@ async def api_accounting_confirm(payload: AccountingConfirmPayload):
             voucher_type=validated["voucher_type"],
             voucher_date=validated["voucher_date"],
             party_ledger=validated["party_ledger"],
-            ledger_entries=payload.ledger_entries,
+            ledger_entries=ledger_entries_for_xml,
             reference=payload.reference,
             narration=payload.narration,
             snapshot=snap,
@@ -1693,7 +1725,7 @@ async def api_accounting_confirm(payload: AccountingConfirmPayload):
         "party_ledger": validated["party_ledger"],
         "reference": payload.reference,
         "narration": payload.narration,
-        "ledger_entries": payload.ledger_entries,
+        "ledger_entries": ledger_entries_for_xml,
         "inventory_entries": validated.get("inventory_entries") or [],
         "total_amount": validated["debit_total"],
         "date_decision": validated.get("date_decision"),
@@ -1751,10 +1783,15 @@ async def api_tally_queue(include_archived: bool = False, archived_only: bool = 
             continue
         uid = rec.get("voucher_uid") or ""
         idem = idem_map.get(uid) or {}
+        raw_state = idem.get("state") or rec.get("precheck_status") or "READY"
+        is_deleted_in_tally = bool(rec.get("deleted_in_tally", False)) and raw_state == "COMMITTED"
+        display_state = "DELETED_IN_TALLY" if is_deleted_in_tally else raw_state
         items.append({
             **rec,
             "archived": is_arch,
-            "import_state": idem.get("state") or rec.get("precheck_status") or "READY",
+            "import_state": display_state,
+            "raw_import_state": raw_state,
+            "deleted_in_tally": is_deleted_in_tally,
             "tally_voucher_number": (idem.get("import_summary") or {}).get("last_vch_id") or idem.get("matched_voucher_number") or "",
             "error": idem.get("error") or rec.get("precheck_error") or "",
             "verified_in_tally": bool(rec.get("verified_in_tally", False)),
@@ -1948,6 +1985,9 @@ async def api_tally_import(payload: TallyImportPayload):
         rec["import_history"] = history
         rec["last_import_state"] = state
         rec["last_import_error"] = err_msg
+        if state == "COMMITTED":
+            rec["tally_status"] = "COMMITTED"
+            rec["deleted_in_tally"] = False
         pf.write_text(json.dumps(rec, indent=2), encoding="utf-8")
         results.append({"batch_id": safe_bid, "file_id": safe_fid, **res, "error": err_msg, "import_summary": imp_summary})
     return {
@@ -1966,6 +2006,8 @@ async def api_tally_verify(payload: TallyImportPayload):
     from datetime import datetime, timezone
     cfg = _get_tally_settings()
     t_url = _tally_url_from_settings(cfg)
+    idem_store = _load_json_file(TALLY_IDEMPOTENCY_STORE, {"vouchers": {}})
+    idem_map = idem_store.get("vouchers") or {}
     verified = []
     for item in payload.items:
         safe_bid = _require_safe_id(item["batch_id"], "batch_id")
@@ -1982,6 +2024,7 @@ async def api_tally_verify(payload: TallyImportPayload):
         )
         is_found = False
         matched_vch_no = ""
+        is_deleted = False
         if db["ok"]:
             cls = classify_existing_vouchers(
                 db.get("vouchers", []),
@@ -1992,7 +2035,15 @@ async def api_tally_verify(payload: TallyImportPayload):
             )
             is_found = cls.get("classification") == "EXACT_MARKER_MATCH"
             matched_vch_no = cls.get("matched_voucher_number") or ""
+            uid = str(rec.get("voucher_uid") or "")
+            was_committed = (
+                str((idem_map.get(uid) or {}).get("state") or "").upper() == "COMMITTED"
+                or str(rec.get("last_import_state") or "").upper() == "COMMITTED"
+                or str(rec.get("tally_status") or "").upper() == "COMMITTED"
+            )
+            is_deleted = bool((not is_found) and was_committed)
             rec["verified_in_tally"] = is_found
+            rec["deleted_in_tally"] = is_deleted
             rec["verified_at"] = datetime.now(timezone.utc).isoformat()
             if matched_vch_no:
                 rec["verified_voucher_number"] = matched_vch_no
@@ -2003,10 +2054,83 @@ async def api_tally_verify(payload: TallyImportPayload):
             "voucher_uid": rec["voucher_uid"],
             "ok": db["ok"],
             "found_in_tally": is_found,
+            "deleted_in_tally": is_deleted,
             "matched_voucher_number": matched_vch_no,
             "error": db.get("error"),
         })
     return {"verified": verified}
+
+
+@app.post("/api/tally/unlock-deleted")
+async def api_tally_unlock_deleted(payload: TallyImportPayload):
+    """Unlock local COMMITTED idempotency locks ONLY after verifying via live Tally Day Book that the voucher is absent."""
+    from datetime import datetime, timezone
+    cfg = _get_tally_settings()
+    t_url = _tally_url_from_settings(cfg)
+    snap = load_tally_snapshot(TALLY_SNAPSHOT_PATH)
+    active_company = ((snap or {}).get("company_name") or cfg.get("company_name") or "").strip()
+
+    results = []
+    unlocked_count = 0
+    blocked_count = 0
+    for item in payload.items:
+        safe_bid = _require_safe_id(item["batch_id"], "batch_id")
+        safe_fid = _require_safe_id(item["file_id"], "file_id")
+        pf = ACCOUNTING_PREP_DIR / f"{safe_bid}__{safe_fid}.json"
+        if not pf.exists():
+            results.append({"batch_id": safe_bid, "file_id": safe_fid, "unlocked": False, "error": "Prepared record not found."})
+            blocked_count += 1
+            continue
+        rec = _load_json_file(pf, {})
+        rec_comp = str(rec.get("company_name") or "").strip()
+        if active_company and rec_comp and active_company.lower() != rec_comp.lower():
+            results.append({
+                "batch_id": safe_bid,
+                "file_id": safe_fid,
+                "unlocked": False,
+                "error": f"Company mismatch: open '{active_company}' != voucher company '{rec_comp}'.",
+            })
+            blocked_count += 1
+            continue
+        res = unlock_deleted_voucher(
+            voucher_uid=str(rec.get("voucher_uid") or ""),
+            company_name=rec["company_name"],
+            date=rec["voucher_date"],
+            voucher_type=rec["voucher_type"],
+            ledger_entries=rec.get("ledger_entries") or [],
+            store_path=TALLY_IDEMPOTENCY_STORE,
+            post_fn=lambda xml_p: post_tally_xml(xml_p, url=t_url),
+        )
+        if res.get("unlocked"):
+            unlocked_count += 1
+            rec["tally_status"] = "READY"
+            rec["last_import_state"] = "READY"
+            rec["last_import_error"] = ""
+            rec["verified_in_tally"] = False
+            rec["deleted_in_tally"] = False
+            rec.pop("verified_voucher_number", None)
+            history = list(rec.get("import_history") or [])
+            history.append({
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "action": res.get("action") or "UNLOCKED_AFTER_TALLY_VERIFY",
+                "state": "READY",
+                "voucher_uid": rec.get("voucher_uid") or "",
+                "error": "",
+            })
+            rec["import_history"] = history
+            pf.write_text(json.dumps(rec, indent=2), encoding="utf-8")
+        else:
+            blocked_count += 1
+        results.append({"batch_id": safe_bid, "file_id": safe_fid, **res})
+
+    return {
+        "results": results,
+        "summary": {
+            "requested": len(payload.items),
+            "unlocked": unlocked_count,
+            "blocked": blocked_count,
+        },
+    }
 
 
 @app.get("/api/settings")

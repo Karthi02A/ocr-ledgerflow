@@ -261,6 +261,58 @@ class TestStageCReviewWorkflow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Auto-Grouped (High Confidence)", app_js)
         self.assertIn("Medium Confidence", app_js)
 
+    def test_4_nested_merge_mark_reviewed_propagates_to_leaf_pages_and_clears_stale_acc_ui(self):
+        bid = "b_sc0004"
+        res_dir = self.batches_dir / bid / "results"
+        res_dir.mkdir(parents=True, exist_ok=True)
+        # Page 0: inward checklist; Pages 1 & 2: two-page invoice merged first (`auto_grouped`), then merged with Page 0 (`confirmed_suggestion`)
+        specs = [
+            ("chk.jpg", _inw_doc(inv_ref="", amount="500.00")),
+            ("inv_p1.jpg", _inv_doc(invoice_no="205", total="500.00")),
+            ("inv_p2.jpg", _inv_doc(invoice_no="205", total="500.00")),
+        ]
+        groups = self._seed_groups(specs)
+        v_chk, v_p1, v_p2 = groups[0]["voucher_id"], groups[1]["voucher_id"], groups[2]["voucher_id"]
+        items = []
+        for idx, (grp, (fname, ext)) in enumerate(zip(groups, specs)):
+            vid = grp["voucher_id"]
+            update_voucher_status(vid, "extracted", groups_dir=self.groups_dir, audit_path=self.grouping_audit_path)
+            items.append({"index": idx, "file_id": vid, "voucher_id": vid, "pages": grp["pages"], "filename": fname, "relative_path": fname, "page_count": 1, "status": "extracted"})
+            (res_dir / f"{vid}.json").write_text(json.dumps({"file_id": vid, "voucher_id": vid, "filename": fname, "page_count": 1, "pages": grp["pages"], "extracted": ext}), encoding="utf-8")
+        (self.batches_dir / bid / "manifest.json").write_text(json.dumps({"batch_id": bid, "status": "completed", "total_files": 3, "total_images": 3, "items": items}), encoding="utf-8")
+
+        # Level-1 merge (inv_p1 + inv_p2)
+        m1 = self.client.post("/api/vouchers/merge", json={"voucher_ids": [v_p1, v_p2], "batch_id": bid})
+        self.assertEqual(m1.status_code, 200)
+        mid_vid = m1.json()["voucher"]["voucher_id"]
+
+        # Level-2 merge (chk + mid_vid)
+        m2 = self.client.post("/api/vouchers/merge", json={"voucher_ids": [v_chk, mid_vid], "batch_id": bid})
+        self.assertEqual(m2.status_code, 200)
+        top_vid = m2.json()["voucher"]["voucher_id"]
+
+        # Mark only the top consolidated voucher as reviewed -> all leaf items must also become 'reviewed'
+        r_rev = self.client.post(f"/api/batches/{bid}/result/{top_vid}/mark-reviewed", json={"actor": "reviewer"})
+        self.assertEqual(r_rev.status_code, 200)
+
+        man = json.loads((self.batches_dir / bid / "manifest.json").read_text(encoding="utf-8"))
+        statuses_by_vid = {it["voucher_id"]: it["status"] for it in man["items"]}
+        self.assertEqual(statuses_by_vid[top_vid], "reviewed")
+        self.assertEqual(statuses_by_vid[mid_vid], "reviewed")
+        self.assertEqual(statuses_by_vid[v_chk], "reviewed")
+        self.assertEqual(statuses_by_vid[v_p1], "reviewed")
+        self.assertEqual(statuses_by_vid[v_p2], "reviewed")
+
+        # Accounting prepare must NOT return 400 on nested merged transactions
+        r_prep = self.client.post("/api/accounting/prepare", json={"batch_id": bid, "file_id": top_vid})
+        self.assertEqual(r_prep.status_code, 200, r_prep.text)
+        self.assertTrue(r_prep.json()["review_gate_ok"])
+
+        # Frontend clears stale Accounting DOM both before batch fetch and when prepare fails with HTTP error
+        app_js = Path("static/app.js").read_text(encoding="utf-8")
+        self.assertIn("loadAccountingTransactions(preferredBatchId = null) {\n  _resetAccOverrides();\n  _resetAccountingUi();", app_js)
+        self.assertIn("_resetAccOverrides();\n    _resetAccountingUi();\n    $(\"accTxId\").value", app_js)
+
 
 if __name__ == "__main__":
     unittest.main()

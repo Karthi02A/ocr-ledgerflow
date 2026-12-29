@@ -56,7 +56,7 @@ function badgeForStatus(status) {
   const s = (status || "").toLowerCase();
   if (["reviewed", "approved", "extracted", "done", "mapped", "matched", "committed", "ready"].includes(s)) return "badge-success";
   if (["failed", "precheck_failed", "error", "unmatched", "incompatible_group"].includes(s)) return "badge-danger";
-  if (["processing", "interrupted", "review_required", "fuzzy_review", "gstin_review", "ambiguous", "uncertain", "uncertain_timeout"].includes(s)) return "badge-warn";
+  if (["processing", "interrupted", "review_required", "fuzzy_review", "gstin_review", "ambiguous", "uncertain", "uncertain_timeout", "deleted_in_tally"].includes(s)) return "badge-warn";
   return "badge-muted";
 }
 
@@ -1587,6 +1587,7 @@ let pendingAccTxId = null;
 
 async function loadAccountingTransactions(preferredBatchId = null) {
   _resetAccOverrides();
+  _resetAccountingUi();
   if (preferredBatchId !== null) accBatchId = preferredBatchId;
   const qs = accBatchId ? `?batch_id=${encodeURIComponent(accBatchId)}` : "";
   const sel = $("accTxSelect");
@@ -1797,7 +1798,8 @@ async function prepareSelectedAccounting() {
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     const msg = err.detail || `Accounting preparation blocked (HTTP ${res.status}).`;
-    accPreparedData = null;
+    _resetAccOverrides();
+    _resetAccountingUi();
     $("accTxId").value = `${bid} / ${fid}`;
     $("accWarnings").innerHTML = `<div class="alert alert-error">${escapeHtml(msg)}</div>`;
     $("accLedgerBody").innerHTML = `<tr><td colspan="5" class="muted">${escapeHtml(msg)}</td></tr>`;
@@ -2362,13 +2364,9 @@ function renderAccLedgerTable() {
   });
 }
 
-async function confirmAccountingReady() {
-  if (!accPreparedData) return;
-  if (!validateAccUiState()) {
-    showGlobalAlert("Resolve all validation errors before confirming ready for Tally.");
-    return;
-  }
-  const entries = (accPreparedData.ledger_rows || [])
+function _buildAccLedgerEntriesPayload() {
+  if (!accPreparedData) return [];
+  return (accPreparedData.ledger_rows || [])
     .filter((r) => r.debit > 0 || r.credit > 0)
     .map((r) => ({
       ledger_name: r.ledger,
@@ -2376,12 +2374,22 @@ async function confirmAccountingReady() {
       is_party_ledger: Boolean(r.is_party_ledger),
       role: r.role || "",
       amount: r.debit > 0 ? -Math.abs(r.debit) : Math.abs(r.credit),
+      descriptions: Array.isArray(r.descriptions) ? r.descriptions : [],
       explicitly_approved: Boolean(
         r.is_party_ledger
         && $("accParty").dataset.userSet === "1"
         && ((r.mapping || {}).match_status === "MATCHED")
       ),
     }));
+}
+
+async function confirmAccountingReady() {
+  if (!accPreparedData) return;
+  if (!validateAccUiState()) {
+    showGlobalAlert("Resolve all validation errors before confirming ready for Tally.");
+    return;
+  }
+  const entries = _buildAccLedgerEntriesPayload();
 
   const res = await fetch("/api/accounting/confirm", {
     method: "POST",
@@ -2427,7 +2435,7 @@ async function loadTallyQueue() {
             <td>${Number(it.total_amount || 0).toFixed(2)}</td>
             <td><span class="badge ${badgeForStatus(it.import_state)}">${escapeHtml(it.import_state)}</span>${it.verified_in_tally ? ' <span class="badge badge-ok">VERIFIED</span>' : ""}</td>
             <td>${escapeHtml(it.tally_voucher_number || "-")}</td>
-            <td class="hint">${escapeHtml(it.error || (it.import_state === "COMMITTED" ? "Imported" : "Eligible"))}</td>
+            <td class="hint">${escapeHtml(it.error || (it.import_state === "DELETED_IN_TALLY" ? "Deleted in Tally Day Book — click Unlock Deleted Lock to re-import or delete batch" : (it.import_state === "COMMITTED" ? "Imported" : "Eligible")))}</td>
           </tr>`
         )
         .join("")
@@ -2691,15 +2699,7 @@ function setupEvents() {
   if ($("btnAccXmlPreview")) {
     $("btnAccXmlPreview").onclick = async () => {
       if (!accPreparedData) return;
-      const entries = (accPreparedData.ledger_rows || [])
-        .filter((r) => r.debit > 0 || r.credit > 0)
-        .map((r) => ({
-          ledger_name: r.ledger,
-          is_deemed_positive: r.debit > 0 ? "Yes" : "No",
-          is_party_ledger: Boolean(r.is_party_ledger),
-          role: r.role || "",
-          amount: r.debit > 0 ? -Math.abs(r.debit) : Math.abs(r.credit),
-        }));
+      const entries = _buildAccLedgerEntriesPayload();
       const res = await fetch("/api/accounting/xml-preview", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2740,9 +2740,40 @@ function setupEvents() {
     const data = await res.json().catch(() => ({}));
     const list = data.verified || [];
     const foundCount = list.filter((v) => v.found_in_tally).length;
-    showGlobalAlert(`Tally Verification: ${foundCount}/${list.length} voucher(s) confirmed in Day Book.`, foundCount === list.length ? "success" : "warning");
+    const delCount = list.filter((v) => v.deleted_in_tally).length;
+    const extra = delCount > 0 ? ` ${delCount} deleted in Tally (select and click Unlock Deleted Lock to re-import or delete batch).` : "";
+    showGlobalAlert(`Tally Verification: ${foundCount}/${list.length} voucher(s) confirmed in Day Book.${extra}`, foundCount === list.length ? "success" : "warning");
     await loadTallyQueue();
   };
+  if ($("btnTallyUnlock")) {
+    $("btnTallyUnlock").onclick = async () => {
+      const checked = Array.from(document.querySelectorAll(".tally-chk")).filter((c) => c.checked);
+      const targets = checked.length
+        ? checked
+        : Array.from(document.querySelectorAll(".tally-chk")).filter((c) => c.dataset.state === "DELETED_IN_TALLY");
+      if (!targets.length) {
+        showGlobalAlert("Select voucher(s) deleted in Tally first (or run Verify in Tally).", "info");
+        return;
+      }
+      const items = targets.map((c) => ({ batch_id: c.dataset.bid, file_id: c.dataset.fid }));
+      const res = await fetch("/api/tally/unlock-deleted", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ items }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showGlobalAlert(data.detail || "Unlock failed.");
+        return;
+      }
+      const s = data.summary || {};
+      const firstErr = (data.results || []).find((r) => !r.unlocked && r.error)?.error || "";
+      const msg = `Tally Lock Reset: ${s.unlocked || 0} unlocked, ${s.blocked || 0} blocked.${firstErr ? ` (${firstErr})` : ""}`;
+      showGlobalAlert(msg, (s.blocked || 0) > 0 && !(s.unlocked || 0) ? "warning" : "success");
+      await loadTallyQueue();
+      loadDashboard();
+    };
+  }
 
   // Settings events
   $("btnSaveTallySettings").onclick = async () => {

@@ -605,12 +605,14 @@ def test_rejected_purchase_xml_educational_and_period_precheck(tmp_path, monkeyp
         voucher_type="Purchase",
         party_ledger="ARIES INDUSTRIES",
         narration="Being Goods Sold To RLT Instrumentation Private Limited",
-        ledger_entries=entries,
+        ledger_entries=saved["ledger_entries"],
         voucher_uid=saved["voucher_uid"],
         reference="AI/0188/25-26",
         objview="Accounting Voucher View",
     )
     assert saved["approved_xml"] == expected_xml
+    assert 'OBJVIEW="Invoice Voucher View"' in saved["approved_xml"]
+    assert "<ISINVOICE>Yes</ISINVOICE>" in saved["approved_xml"]
     assert "<DATE>20250917</DATE>" in saved["approved_xml"]
 
     # 1. Blocked as PRECHECK_FAILED when starting_from=20260401 (no Tally HTTP call, date unchanged)

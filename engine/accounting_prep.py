@@ -878,6 +878,74 @@ def _validate_date_decision(
     return True, norm_decision, None
 
 
+def _format_item_description_line(li: dict[str, Any]) -> str:
+    """Format a concise accounting-mode description line for Tally `<BASICUSERDESCRIPTION>` / Narration."""
+    desc = " ".join(str(li.get("description") or "").splitlines()).strip()
+    if not desc:
+        return ""
+    qty = to_decimal(li.get("quantity"))
+    unit = str(li.get("unit") or "").strip()
+    rate = to_decimal(li.get("rate"))
+    amt = to_decimal(li.get("amount"))
+    parts: list[str] = []
+    if qty is not None and qty > Decimal("0"):
+        q_str = f"{qty:f}".rstrip("0").rstrip(".") or str(qty)
+        parts.append(f"{q_str} {unit}".strip() if unit else q_str)
+    if rate is not None and rate > Decimal("0"):
+        parts.append(f"@ {q2(rate)}")
+    qty_rate_txt = " ".join(parts)
+    if qty_rate_txt and amt is not None and amt > Decimal("0"):
+        return f"{desc[:90]} | {qty_rate_txt} = {q2(amt):,}"
+    if amt is not None and amt > Decimal("0"):
+        return f"{desc[:90]} = {q2(amt):,}"
+    return desc[:110]
+
+
+def _summarize_items_for_narration(line_items_list: list[dict[str, Any]], max_len: int = 240) -> str:
+    """Build compact Day Book narration item text while keeping `(+N more)` marker intact for multi-item invoices."""
+    if not line_items_list:
+        return ""
+    first_lines = str((line_items_list[0] or {}).get("description") or "").splitlines()
+    first_desc = first_lines[0].strip() if first_lines else ""
+    if len(line_items_list) == 1:
+        line1 = _format_item_description_line(line_items_list[0])
+        return (line1 or first_desc)[:120]
+
+    summary_chunks: list[str] = []
+    seen_chunks: dict[str, int] = {}
+    for li in line_items_list:
+        desc_l = " ".join(str(li.get("description") or "").splitlines()).strip()
+        qty = to_decimal(li.get("quantity"))
+        unit = str(li.get("unit") or "").strip()
+        amt = to_decimal(li.get("amount"))
+        if not desc_l:
+            continue
+        short_d = desc_l[:40]
+        if qty is not None and qty > Decimal("0"):
+            q_s = f"{qty:f}".rstrip("0").rstrip(".")
+            spec = f"{short_d} ({q_s} {unit})".strip() if unit else f"{short_d} ({q_s})"
+        elif amt is not None and amt > Decimal("0"):
+            spec = f"{short_d} ({q2(amt):,})"
+        else:
+            spec = short_d
+        if spec in seen_chunks:
+            seen_chunks[spec] += 1
+        else:
+            seen_chunks[spec] = 1
+            summary_chunks.append(spec)
+
+    formatted_parts = [f"{sc} x{seen_chunks[sc]}" if seen_chunks[sc] > 1 else sc for sc in summary_chunks]
+    joined = ""
+    for fp in formatted_parts:
+        cand = f"{joined}; {fp}" if joined else fp
+        if len(cand) > max_len:
+            break
+        joined = cand
+    head = first_desc[:50] if first_desc else ""
+    marker = f"{head} (+{len(line_items_list) - 1} more)" if head else f"(+{len(line_items_list) - 1} items)"
+    return f"{marker} [{joined}]" if joined else marker
+
+
 def prepare_accounting_proposal(
     *,
     batch_id: str,
@@ -1003,6 +1071,7 @@ def prepare_accounting_proposal(
             cr: Decimal,
             is_party: bool = False,
             role_tag: str = "",
+            descriptions: Optional[list[str]] = None,
         ) -> dict[str, Any]:
             if mapping.get("match_status") != "MATCHED":
                 msg = mapping.get("reason") or f"Unresolved ledger ({mapping.get('match_status')})"
@@ -1020,7 +1089,7 @@ def prepare_accounting_proposal(
                         snapshot=snapshot,
                         gstin=party_gstin if is_party else "",
                     )
-            return {
+            row_out = {
                 "ledger": mapping.get("matched_ledger") or fallback_name,
                 "group": mapping.get("matched_parent_group") or "-",
                 "debit": float(q2(dr)),
@@ -1032,6 +1101,9 @@ def prepare_accounting_proposal(
                 "compatible_ledgers": list(compatible_by_role.get(eff_role, [])),
                 "proposed_master": proposed_master,
             }
+            if descriptions:
+                row_out["descriptions"] = list(descriptions)
+            return row_out
 
         if v_low == "contra":
             # Both debit and credit are settlement ledgers (Cash-in-Hand / Bank Accounts / Bank OD A/c)
@@ -1223,7 +1295,14 @@ def prepare_accounting_proposal(
                     )
                     cls_res["line_no"] = idx_li
                     cls_res["amount"] = q2(li_amt) if li_amt is not None else Decimal("0.00")
+                    cls_res["desc_line"] = _format_item_description_line(li)
                     item_classifications.append(cls_res)
+
+            all_item_descs = [
+                _format_item_description_line(li)
+                for li in line_items_acc
+                if isinstance(li, dict) and _format_item_description_line(li)
+            ]
 
             counter_map = _pick_dynamic_ledger(
                 snapshot=snapshot,
@@ -1242,7 +1321,7 @@ def prepare_accounting_proposal(
                     and len(item_classifications) >= 1
                     and all(ic["amount"] > Decimal("0.00") and ic.get("mapping") for ic in item_classifications)
                 )
-                grouped_item_buckets: list[tuple[dict[str, Any], Decimal]] = []
+                grouped_item_buckets: list[tuple[dict[str, Any], Decimal, list[str]]] = []
                 if use_item_split:
                     bucket_map: dict[tuple[str, str], dict[str, Any]] = {}
                     for ic in item_classifications:
@@ -1250,35 +1329,37 @@ def prepare_accounting_proposal(
                         mstat = str(ic.get("match_status") or "UNMATCHED")
                         bkey = (lname, mstat) if lname else (f"__unmatched_{ic['line_no']}", mstat)
                         if bkey not in bucket_map:
-                            bucket_map[bkey] = {"map": ic["mapping"], "amt": Decimal("0.00")}
+                            bucket_map[bkey] = {"map": ic["mapping"], "amt": Decimal("0.00"), "descs": []}
                         bucket_map[bkey]["amt"] += ic["amount"]
-                    grouped_item_buckets = [(v["map"], q2(v["amt"])) for v in bucket_map.values()]
-                    sum_grouped = q2(sum((amt for _, amt in grouped_item_buckets), Decimal("0.00")))
+                        if ic.get("desc_line"):
+                            bucket_map[bkey]["descs"].append(ic["desc_line"])
+                    grouped_item_buckets = [(v["map"], q2(v["amt"]), v["descs"]) for v in bucket_map.values()]
+                    sum_grouped = q2(sum((amt for _, amt, _ in grouped_item_buckets), Decimal("0.00")))
                     # Only use multi-bucket split when item totals align with base_dec (within ₹1 rounding/discount tolerance)
                     if abs(base_dec - sum_grouped) <= Decimal("1.00") and len(grouped_item_buckets) >= 1:
                         delta = q2(base_dec - sum_grouped)
                         if delta != Decimal("0.00"):
                             max_i = max(range(len(grouped_item_buckets)), key=lambda i: grouped_item_buckets[i][1])
-                            m_top, a_top = grouped_item_buckets[max_i]
-                            grouped_item_buckets[max_i] = (m_top, q2(a_top + delta))
+                            m_top, a_top, d_top = grouped_item_buckets[max_i]
+                            grouped_item_buckets[max_i] = (m_top, q2(a_top + delta), d_top)
                     else:
                         grouped_item_buckets = []
 
                 if len(grouped_item_buckets) >= 2:
                     selected_counter_ledger = grouped_item_buckets[0][0].get("matched_ledger") or selected_counter_ledger
-                    for b_map, b_amt in grouped_item_buckets:
+                    for b_map, b_amt, b_descs in grouped_item_buckets:
                         if b_amt <= Decimal("0.00"):
                             continue
                         dr, cr = (b_amt, Decimal("0.00")) if is_purchase_side else (Decimal("0.00"), b_amt)
-                        ledger_rows.append(_row_from_map(b_map, b_map.get("matched_ledger") or "", dr, cr, role_tag=counter_role))
+                        ledger_rows.append(_row_from_map(b_map, b_map.get("matched_ledger") or "", dr, cr, role_tag=counter_role, descriptions=b_descs))
                 elif len(grouped_item_buckets) == 1 and grouped_item_buckets[0][0].get("match_status") == "MATCHED":
-                    single_map = grouped_item_buckets[0][0]
+                    single_map, _, single_descs = grouped_item_buckets[0]
                     selected_counter_ledger = single_map.get("matched_ledger") or selected_counter_ledger
                     dr, cr = (base_dec, Decimal("0.00")) if is_purchase_side else (Decimal("0.00"), base_dec)
-                    ledger_rows.append(_row_from_map(single_map, selected_counter_ledger, dr, cr, role_tag=counter_role))
+                    ledger_rows.append(_row_from_map(single_map, selected_counter_ledger, dr, cr, role_tag=counter_role, descriptions=single_descs or all_item_descs))
                 else:
                     dr, cr = (base_dec, Decimal("0.00")) if is_purchase_side else (Decimal("0.00"), base_dec)
-                    ledger_rows.append(_row_from_map(counter_map, counter_ledger_override or "", dr, cr, role_tag=counter_role))
+                    ledger_rows.append(_row_from_map(counter_map, counter_ledger_override or "", dr, cr, role_tag=counter_role, descriptions=all_item_descs))
 
             for tl in tax_lines:
                 t_type = str(tl.get("tax_type") or "TAX")
@@ -1492,20 +1573,14 @@ def prepare_accounting_proposal(
     extracted_narration = _extract_narration_from_doc(doc_for_acc, interp)
     inv_ref = str(interp.get("voucher_number") or interp.get("reference_number") or "").strip()
     line_items_list = interp.get("line_items") or []
-    first_item_desc = ""
-    if line_items_list:
-        desc_lines = str((line_items_list[0] or {}).get("description") or "").splitlines()
-        first_item_desc = desc_lines[0].strip() if desc_lines else ""
     party_gst_note = f" ({party_gstin})" if party_gstin and party_raw and party_raw.strip().lower() in ("sundry creditors", "sundry debtors") else (f" ({party_gstin})" if party_gstin else "")
     base_narr = f"{vtype} - {party_raw}{party_gst_note if ledger_rows and any((r.get('mapping') or {}).get('match_method') == 'standard_control_ledger' for r in ledger_rows) else ''}".strip() if party_raw else str(vtype or "").strip()
     extra_parts = [base_narr] if base_narr else []
     if inv_ref:
         extra_parts.append(f"Ref: {inv_ref}")
-    if first_item_desc:
-        item_label = first_item_desc[:50] if len(line_items_list) > 1 else first_item_desc[:60]
-        if len(line_items_list) > 1:
-            item_label = f"{item_label} (+{len(line_items_list) - 1} more)"
-        extra_parts.append(item_label)
+    items_narr = _summarize_items_for_narration(line_items_list)
+    if items_narr:
+        extra_parts.append(items_narr)
     fallback_narration = " | ".join(extra_parts)
     clean_narr_override = (narration_override or "").strip()
     proposed_narration = clean_narr_override or extracted_narration or fallback_narration
@@ -1743,7 +1818,14 @@ def evaluate_transaction_review_status(
             sfid = str(sd.get("file_id") or "")
             svid = str(sd.get("voucher_id") or sfid)
             live_item = items_by_id.get(sfid) or items_by_id.get(svid) or {}
-            st = str(live_item.get("status") or sd.get("status") or "extracted").strip().lower()
+            live_st = str(live_item.get("status") or "").strip().lower()
+            sd_st = str(sd.get("status") or "").strip().lower()
+            # If parent consolidated transaction + source_documents entry were both explicitly signed off as reviewed,
+            # preserve reviewed status even if a multi-level nested manifest item remained at initial 'extracted'.
+            if main_status in _REVIEWED_STATUSES and sd_st in _REVIEWED_STATUSES and live_st in ("", "extracted"):
+                st = sd_st
+            else:
+                st = live_st or sd_st or "extracted"
             fname = str(live_item.get("filename") or sd.get("filename") or sfid or svid)
             role = str(sd.get("role") or "DOCUMENT")
             is_prim = bool(sd.get("is_primary", role in PRIMARY_ACCOUNTING_ROLES))
@@ -2640,6 +2722,76 @@ def check_tally_date_compatibility(
                 "Use a licensed TallyPrime instance to import this original invoice date."
             )
     return None
+
+
+def enrich_ledger_entries_with_descriptions(
+    ledger_entries: list[dict[str, Any]],
+    proposal_ledger_rows: Optional[list[dict[str, Any]]],
+    *,
+    inventory_entries: Optional[list[dict[str, Any]]] = None,
+) -> list[dict[str, Any]]:
+    """
+    Fill missing `descriptions` on non-party ledger entries from `proposal['ledger_rows']`
+    so Accounting Invoice mode still carries product/service lines even if the client omitted them
+    (e.g., cached browser JS). Never overwrites explicit non-empty descriptions.
+    """
+    if not ledger_entries or not proposal_ledger_rows:
+        return ledger_entries
+    if inventory_entries:
+        # Stock-item vouchers render ALLINVENTORYENTRIES.LIST directly.
+        return ledger_entries
+
+    by_ledger: dict[str, list[str]] = {}
+    counter_descs: list[str] = []
+    for row in proposal_ledger_rows:
+        if row.get("is_party_ledger"):
+            continue
+        raw_d = row.get("descriptions") or row.get("user_descriptions") or []
+        clean_d = [str(d).strip() for d in raw_d if str(d or "").strip()]
+        if not clean_d:
+            continue
+        lname = str(row.get("ledger_name") or "").strip().lower()
+        if lname:
+            by_ledger.setdefault(lname, []).extend(clean_d)
+        r_role = str(row.get("role") or "").strip().lower()
+        if r_role in ("expense_or_purchase", "income_or_sales"):
+            counter_descs.extend(clean_d)
+
+    if not by_ledger and not counter_descs:
+        return ledger_entries
+
+    enriched: list[dict[str, Any]] = []
+    fallback_assigned = False
+    for entry in ledger_entries:
+        e_copy = dict(entry)
+        existing = [
+            str(d).strip()
+            for d in (e_copy.get("descriptions") or e_copy.get("user_descriptions") or [])
+            if str(d or "").strip()
+        ]
+        if not e_copy.get("is_party_ledger") and not existing:
+            lname = str(e_copy.get("ledger_name") or "").strip().lower()
+            matched = by_ledger.get(lname)
+            if matched:
+                e_copy["descriptions"] = list(matched)
+                fallback_assigned = True
+        enriched.append(e_copy)
+
+    # If the user overrode the counter ledger name so exact match didn't hit, attach to the
+    # single primary purchase/sales/expense non-tax ledger line.
+    if not fallback_assigned and counter_descs:
+        non_party_non_tax = [
+            i
+            for i, e in enumerate(enriched)
+            if not e.get("is_party_ledger")
+            and not [str(d).strip() for d in (e.get("descriptions") or e.get("user_descriptions") or []) if str(d or "").strip()]
+            and str(e.get("role") or "").strip().lower() not in ("tax", "gst", "round_off")
+            and not any(tok in str(e.get("ledger_name") or "").strip().lower() for tok in ("cgst", "sgst", "igst", "cess", "round off", "rounding"))
+        ]
+        if non_party_non_tax:
+            enriched[non_party_non_tax[0]]["descriptions"] = list(counter_descs)
+
+    return enriched
 
 
 def generate_voucher_xml_preview(

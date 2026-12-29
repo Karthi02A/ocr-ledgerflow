@@ -90,13 +90,22 @@ def build_voucher_xml_with_marker(
 
     clean_inv_entries = [ie for ie in (inventory_entries or []) if isinstance(ie, dict) and str(ie.get("stock_item_name") or "").strip()]
     v_low = voucher_type.strip().lower()
-    use_invoice_view = bool(clean_inv_entries) and v_low in ("purchase", "sales", "debit note", "credit note")
+    is_invoice_vtype = v_low in ("purchase", "sales", "debit note", "credit note")
+    use_item_invoice_view = bool(clean_inv_entries) and is_invoice_vtype
+    has_ledger_descriptions = any(
+        bool([str(d).strip() for d in (e.get("descriptions") or e.get("user_descriptions") or []) if str(d or "").strip()])
+        for e in ledger_entries
+        if not e.get("is_party_ledger")
+    )
+    use_accounting_invoice_view = (not use_item_invoice_view) and has_ledger_descriptions and is_invoice_vtype
+    use_invoice_view = use_item_invoice_view or use_accounting_invoice_view
     is_purchase_side = v_low in ("purchase", "debit note")
 
     inv_covered_remaining: dict[str, float] = {}
     inv_xml_blocks: list[str] = []
     if use_invoice_view:
         objview = "Invoice Voucher View"
+    if use_item_invoice_view:
         deemed_inv = "Yes" if is_purchase_side else "No"
         for ie in clean_inv_entries:
             sname = escape(str(ie["stock_item_name"]).strip())
@@ -149,8 +158,8 @@ def build_voucher_xml_with_marker(
     for e in ordered_entries:
         raw_lname = str(e["ledger_name"]).strip()
         amt = float(e["amount"])
-        # In Invoice Voucher View, subtract inventory-allocated amounts per ledger while retaining any non-inventory residual (e.g. mixed service+stock lines).
-        if use_invoice_view and not e.get("is_party_ledger"):
+        # In Item Invoice Voucher View, subtract inventory-allocated amounts per ledger while retaining any non-inventory residual (e.g. mixed service+stock lines).
+        if use_item_invoice_view and not e.get("is_party_ledger"):
             e_role = str(e.get("role") or "").lower()
             lkey = raw_lname.lower()
             rem_inv = inv_covered_remaining.get(lkey, 0.0)
@@ -179,11 +188,24 @@ def build_voucher_xml_with_marker(
                 f"\n                <AMOUNT>{amt:.2f}</AMOUNT>"
                 f"\n              </BILLALLOCATIONS.LIST>"
             )
+        desc_xml = ""
+        raw_descs = e.get("descriptions") or e.get("user_descriptions") or []
+        clean_descs = [str(d).strip() for d in raw_descs if str(d or "").strip()]
+        if clean_descs:
+            desc_lines_xml = "\n".join(
+                f"                <BASICUSERDESCRIPTION>{escape(d_txt)}</BASICUSERDESCRIPTION>"
+                for d_txt in clean_descs
+            )
+            desc_xml = (
+                f"\n              <BASICUSERDESCRIPTION.LIST TYPE=\"String\">"
+                f"\n{desc_lines_xml}"
+                f"\n              </BASICUSERDESCRIPTION.LIST>"
+            )
         entries_xml.append(
             f"""            <{ledger_list_tag}>
               <LEDGERNAME>{lname}</LEDGERNAME>
               <ISDEEMEDPOSITIVE>{deemed}</ISDEEMEDPOSITIVE>{party_line}
-              <AMOUNT>{amt:.2f}</AMOUNT>{bill_alloc_xml}
+              <AMOUNT>{amt:.2f}</AMOUNT>{bill_alloc_xml}{desc_xml}
             </{ledger_list_tag}>"""
         )
 
@@ -629,3 +651,76 @@ def recover_uncertain(
         store["vouchers"][voucher_uid] = existing
         _write_store(store_path, store)
         return {"voucher_uid": voucher_uid, "state": STATE_UNCERTAIN_TIMEOUT, "action": "REQUIRES_EXPLICIT_RESOLUTION"}
+
+
+def unlock_deleted_voucher(
+    *,
+    voucher_uid: str,
+    company_name: str,
+    date: str,
+    voucher_type: str,
+    ledger_entries: list[dict[str, Any]],
+    actor: str = "accountant",
+    reason: str = "Voucher deleted in Tally Day Book",
+    store_path: Path = DEFAULT_STORE_PATH,
+    post_fn: Callable[[str], dict[str, Any]] = post_tally_xml,
+) -> dict[str, Any]:
+    """
+    Safely remove a stale idempotency lock ONLY after verifying via live Tally Day Book query
+    that the voucher_uid is absent from Tally (prevents accidental duplicate imports while
+    allowing re-import or batch deletion when vouchers were genuinely deleted in Tally).
+    """
+    with _store_file_lock(store_path):
+        store = _read_store(store_path)
+        existing = store["vouchers"].get(voucher_uid)
+
+        db = query_daybook_vouchers(company_name, date, post_fn=post_fn, voucher_type=voucher_type)
+        if not db["ok"]:
+            return {
+                "voucher_uid": voucher_uid,
+                "unlocked": False,
+                "action": "UNLOCK_BLOCKED_TALLY_UNREACHABLE",
+                "error": f"Cannot verify Tally Day Book before unlocking: {db.get('error')}",
+            }
+
+        match = classify_existing_vouchers(
+            db["vouchers"],
+            voucher_uid=voucher_uid,
+            date=date,
+            voucher_type=voucher_type,
+            ledger_entries=ledger_entries,
+        )
+        if match["classification"] == "EXACT_MARKER_MATCH":
+            return {
+                "voucher_uid": voucher_uid,
+                "unlocked": False,
+                "action": "UNLOCK_BLOCKED_STILL_IN_TALLY",
+                "error": (
+                    f"Voucher '{voucher_uid}' still exists in Tally Day Book "
+                    f"(Vch No: {match.get('matched_voucher_number') or 'present'}); delete it in Tally first."
+                ),
+            }
+
+        prev_state = existing.get("state") if existing else "NONE"
+        if existing:
+            store["vouchers"].pop(voucher_uid, None)
+        audit_log = list(store.get("unlock_audit") or [])
+        audit_log.append({
+            "timestamp": time.time(),
+            "voucher_uid": voucher_uid,
+            "previous_state": prev_state,
+            "company_name": company_name,
+            "date": date,
+            "voucher_type": voucher_type,
+            "actor": actor,
+            "reason": reason,
+            "action": "unlocked_after_verified_absence_in_tally",
+        })
+        store["unlock_audit"] = audit_log
+        _write_store(store_path, store)
+        return {
+            "voucher_uid": voucher_uid,
+            "unlocked": True,
+            "previous_state": prev_state,
+            "action": "UNLOCKED_AFTER_TALLY_VERIFY",
+        }

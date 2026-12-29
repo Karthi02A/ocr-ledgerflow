@@ -1085,5 +1085,192 @@ def test_production_role_hsn_chapter_service_routing_and_company_suffixes():
     assert good_ribbon["ledger"] == "Printing & Stationery"
 
 
+def test_combined_item_gst_table_tax_invoice_receipt_and_duplicate_ocr_gstin():
+    """Combined item+GST% table sums items without treating Tax% as money, honors Receiver section & Tax Invoice / Receipt, and deduplicates 1-char GSTIN OCR typo."""
+    doc = {
+        "document_type": "Tax Invoice / Receipt",
+        "fields": [
+            {"section": "Header", "original_label": "Company Name", "generated_key": "company_name", "raw_value": "SILK SUPPLIER EMPORIUM"},
+            {"section": "Header", "original_label": "GSTIN", "generated_key": "gstin", "raw_value": "33AAEFR5012M1ZB"},
+            {"section": "Header", "original_label": "GSTIN", "generated_key": "gstin_2", "raw_value": "33AAAEFR5012M1ZB"},
+            {"section": "Header", "original_label": "Tax Invoice No", "generated_key": "tax_invoice_no", "raw_value": "R-0001"},
+            {"section": "Header", "original_label": "Invoice Date", "generated_key": "invoice_date", "raw_value": "01-Apr-25"},
+            {"section": "Details of Receiver (Billed To)", "original_label": "Name", "generated_key": "name", "raw_value": "RLT INSTRUMENTATION PVT LTD (CGL)"},
+            {"section": "Details of Receiver (Billed To)", "original_label": "GSTIN", "generated_key": "gstin_3", "raw_value": "33AACCR8740B1ZP"},
+            {"section": "Summary", "original_label": "Sales Total Taxable Value", "generated_key": "sales_total_taxable_value", "raw_value": "11476.28"},
+            {"section": "Summary", "original_label": "Sales Total CGST Amount", "generated_key": "sales_total_cgst_amount", "raw_value": "286.90"},
+            {"section": "Summary", "original_label": "Sales Total SGST Amount", "generated_key": "sales_total_sgst_amount", "raw_value": "286.90"},
+            {"section": "Summary", "original_label": "Grand Total", "generated_key": "grand_total", "raw_value": "12050.08"},
+        ],
+        "tables": [
+            {
+                "table_name": "Line Items",
+                "headers": [
+                    "SNo", "Description", "HSN Code", "Qty", "UOM", "Rate",
+                    "Taxable Value", "CGST Tax%", "CGST Amount", "SGST Tax%", "SGST Amount", "Total",
+                ],
+                "rows": [
+                    ["1", "MILL SAREE A", "52082220", "10.00", "CMS", "1011.44", "10114.36", "2.50", "252.86", "2.50", "252.86", "10620.08"],
+                    ["2", "MILL SAREE B", "540710", "1.00", "PCS", "680.95", "680.96", "2.50", "17.02", "2.50", "17.02", "715.00"],
+                    ["3", "MILL SAREE C", "540710", "1.00", "PCS", "680.95", "680.96", "2.50", "17.02", "2.50", "17.02", "715.00"],
+                ],
+            }
+        ],
+    }
+    interp = interpret_and_validate_accounting(
+        doc, client_company_name="RLT INSTRUMENTATION PVT. LTD", client_company_gstin="33AACCR8740B1ZP"
+    )
+    assert interp["voucher_type_candidate"] == "Purchase"
+    assert interp["buyer_name"] == "RLT INSTRUMENTATION PVT LTD (CGL)"
+    assert interp["buyer_gstin"] == "33AACCR8740B1ZP"
+    assert interp["seller_gstin"] == "33AAEFR5012M1ZB"
+    assert len(interp["line_items"]) == 3
+    assert interp["subtotal_taxable"] == "11476.28"
+    assert interp["total_tax"] == "573.80"
+    assert interp["reconciliation"]["status"] == "matched"
+    assert interp["validation_errors"] == []
+
+    # True Receipt Voucher still classifies as Receipt
+    receipt_doc = {
+        "document_type": "Receipt Voucher",
+        "fields": [
+            {"section": "Header", "original_label": "Received From", "raw_value": "ACME BUYER"},
+            {"section": "Summary", "original_label": "Total", "raw_value": "5000.00"},
+        ],
+    }
+    rec_interp = interpret_and_validate_accounting(receipt_doc, client_company_name="ACME BUYER")
+    assert rec_interp["voucher_type_candidate"] == "Receipt"
+
+
+def test_accounting_mode_xml_includes_ledger_descriptions_and_multi_item_narration():
+    """Accounting-only mode attaches <BASICUSERDESCRIPTION.LIST> per CapEx/OpEx ledger row and compact item summary in Narration."""
+    from engine.accounting_prep import generate_voucher_xml_preview
+
+    snap = {
+        "company_name": "Test Buyer Corp",
+        "group_ancestors": {
+            "Purchase Accounts": ["Purchase Accounts"],
+            "Indirect Expenses": ["Indirect Expenses"],
+            "Fixed Assets": ["Fixed Assets"],
+            "Sundry Creditors": ["Sundry Creditors"],
+            "Duties & Taxes": ["Duties & Taxes"],
+        },
+        "ledgers": [
+            {"ledger_name": "Purchases", "parent_group": "Purchase Accounts"},
+            {"ledger_name": "Office Equipment", "parent_group": "Fixed Assets"},
+            {"ledger_name": "Input CGST @ 9%", "parent_group": "Duties & Taxes"},
+            {"ledger_name": "Input SGST @ 9%", "parent_group": "Duties & Taxes"},
+            {"ledger_name": "Sundry Creditors", "parent_group": "Sundry Creditors"},
+        ],
+        "stock_items": [],
+        "units": [{"unit_name": "NOS"}],
+    }
+    doc = {
+        "document_type": "Tax Invoice",
+        "fields": [
+            {"section": "Header", "original_label": "Supplier Name", "raw_value": "MIXED OFFICE SUPPLIES CO"},
+            {"section": "Header", "original_label": "Invoice No", "raw_value": "MIX-101"},
+            {"section": "Header", "original_label": "Invoice Date", "raw_value": "15-May-2025"},
+            {"section": "Billing", "original_label": "Buyer Name", "raw_value": "Test Buyer Corp"},
+            {"section": "Summary", "original_label": "Sub Total", "raw_value": "26000.00"},
+            {"section": "Summary", "original_label": "CGST @ 9%", "raw_value": "2340.00"},
+            {"section": "Summary", "original_label": "SGST @ 9%", "raw_value": "2340.00"},
+            {"section": "Summary", "original_label": "Grand Total", "raw_value": "30680.00"},
+        ],
+        "tables": [
+            {
+                "table_name": "Items",
+                "headers": ["Description", "HSN", "Qty", "Unit", "Rate", "Amount"],
+                "rows": [
+                    ["Executive Laser Printer", "8443", "1", "NOS", "25000.00", "25000.00"],
+                    ["Printer Ink Cartridge", "3215", "2", "NOS", "500.00", "1000.00"],
+                ],
+            }
+        ],
+    }
+    prop = prepare_accounting_proposal(
+        batch_id="b_mix",
+        file_id="v_mix",
+        doc=doc,
+        snapshot=snap,
+        tally_cfg={"company_name": "Test Buyer Corp", "client_company_name": "Test Buyer Corp"},
+        approved_mappings={},
+    )
+    assert "(+1 more)" in prop["proposed_narration"]
+    assert "Executive Laser Printer (1 NOS)" in prop["proposed_narration"]
+    assert "Printer Ink Cartridge (2 NOS)" in prop["proposed_narration"]
+
+    entries = [
+        {
+            "ledger_name": r["ledger"],
+            "is_deemed_positive": "Yes" if r["debit"] > 0 else "No",
+            "is_party_ledger": bool(r.get("is_party_ledger")),
+            "role": r.get("role") or "",
+            "amount": -abs(r["debit"]) if r["debit"] > 0 else abs(r["credit"]),
+            "descriptions": r.get("descriptions") or [],
+        }
+        for r in prop["ledger_rows"]
+    ]
+    prev = generate_voucher_xml_preview(
+        company_name="Test Buyer Corp",
+        source_doc_id="v_mix",
+        voucher_type="Purchase",
+        voucher_date="20250515",
+        party_ledger="Sundry Creditors",
+        ledger_entries=entries,
+        reference="MIX-101",
+        narration=prop["proposed_narration"],
+        snapshot=snap,
+    )
+    xml_out = prev["xml"]
+    assert 'OBJVIEW="Invoice Voucher View"' in xml_out
+    assert "<ISINVOICE>Yes</ISINVOICE>" in xml_out
+    assert "<LEDGERENTRIES.LIST>" in xml_out
+    assert "<ALLLEDGERENTRIES.LIST>" not in xml_out
+    assert "<ALLINVENTORYENTRIES.LIST>" not in xml_out
+    assert xml_out.index("<LEDGERNAME>Sundry Creditors</LEDGERNAME>") < xml_out.index("<LEDGERNAME>Purchases</LEDGERNAME>")
+    assert '<BASICUSERDESCRIPTION.LIST TYPE="String">' in xml_out
+    assert "<BASICUSERDESCRIPTION>Executive Laser Printer | 1 NOS @ 25000.00 = 25,000.00</BASICUSERDESCRIPTION>" in xml_out
+    assert "<BASICUSERDESCRIPTION>Printer Ink Cartridge | 2 NOS @ 500.00 = 1,000.00</BASICUSERDESCRIPTION>" in xml_out
+
+    # Plain accounting voucher without descriptions or inventory keeps Accounting Voucher View
+    entries_no_desc = [{k: v for k, v in e.items() if k != "descriptions"} for e in entries]
+    prev_plain = generate_voucher_xml_preview(
+        company_name="Test Buyer Corp",
+        source_doc_id="v_mix",
+        voucher_type="Purchase",
+        voucher_date="20250515",
+        party_ledger="Sundry Creditors",
+        ledger_entries=entries_no_desc,
+        reference="MIX-101",
+        narration="Plain voucher",
+        snapshot=snap,
+    )
+    assert 'OBJVIEW="Accounting Voucher View"' in prev_plain["xml"]
+    assert "<ISINVOICE>Yes</ISINVOICE>" not in prev_plain["xml"]
+    assert "<ALLLEDGERENTRIES.LIST>" in prev_plain["xml"]
+
+    # Backend fallback enriches missing descriptions (including when counter ledger is overridden)
+    from engine.accounting_prep import enrich_ledger_entries_with_descriptions
+
+    enriched = enrich_ledger_entries_with_descriptions(entries_no_desc, prop["ledger_rows"])
+    assert any(e.get("descriptions") for e in enriched if not e.get("is_party_ledger"))
+
+    # Does not touch stock-item vouchers
+    unchanged_stock = enrich_ledger_entries_with_descriptions(
+        entries_no_desc,
+        prop["ledger_rows"],
+        inventory_entries=[{"stock_item_name": "Executive Laser Printer", "amount": 25000.0}],
+    )
+    assert not any(e.get("descriptions") for e in unchanged_stock)
+
+    # Does not overwrite explicit descriptions sent by frontend
+    explicit = [dict(e, descriptions=["Custom line"]) if not e.get("is_party_ledger") else dict(e) for e in entries_no_desc]
+    kept = enrich_ledger_entries_with_descriptions(explicit, prop["ledger_rows"])
+    assert all(e["descriptions"] == ["Custom line"] for e in kept if not e.get("is_party_ledger"))
+
+
+
+
 
 

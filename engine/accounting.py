@@ -316,11 +316,30 @@ def _pick_preferred_gstin(existing: str, candidate: str) -> str:
     return existing
 
 
+def _edit_dist_le2(a: str, b: str) -> int:
+    """Bounded Levenshtein distance up to 3 for GSTIN OCR variant detection."""
+    if a == b:
+        return 0
+    if abs(len(a) - len(b)) > 2:
+        return 3
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, start=1):
+        curr = [i]
+        for j, cb in enumerate(b, start=1):
+            curr.append(min(curr[-1] + 1, prev[j] + 1, prev[j - 1] + (0 if ca == cb else 1)))
+        prev = curr
+    return prev[-1]
+
+
 def _is_near_gstin_ocr_variant(a: str, b: str) -> bool:
-    """True when two 15-char GSTINs differ in at most 2 positions (OCR digit/letter misreads)."""
-    if not a or not b or len(a) != 15 or len(b) != 15:
+    """True when two GSTIN strings are within edit distance <= 2 (handles 1-char OCR sub/ins/del typos)."""
+    if not a or not b:
         return False
-    return sum(1 for x, y in zip(a, b) if x != y) <= 2
+    if len(a) != 15 and len(b) != 15:
+        return False
+    if not (13 <= len(a) <= 17 and 13 <= len(b) <= 17):
+        return False
+    return _edit_dist_le2(a, b) <= 2
 
 
 def _doc_type_from_dict(d: dict[str, Any]) -> str:
@@ -706,6 +725,13 @@ def _expand_packed_multiline_row(row: Any, headers: list[str], is_tax_table: boo
     return expanded
 
 
+def _is_tax_rate_header(raw_hdr: str, hkey: str) -> bool:
+    """True when column header holds a tax percentage (e.g. `CGST Tax%`, `CGST Rate`), False for slab-amount headers like `CGST 9%`."""
+    if "rate" in hkey or "pct" in hkey:
+        return True
+    return bool("%" in raw_hdr and not re.search(r"\d+(?:\.\d+)?\s*%", raw_hdr))
+
+
 def _parse_tables(
     tables: list[dict[str, Any]],
 ) -> tuple[list[AccountingLineItem], list[TaxLine], list[ChargeOrDiscount], list[ChargeOrDiscount], Optional[Decimal], Optional[Decimal], Optional[Decimal]]:
@@ -726,12 +752,22 @@ def _parse_tables(
         rows = tbl.get("rows") or []
         tname = str(tbl.get("table_name") or "").lower()
 
-        is_tax_table = (
+        has_tax_cue = (
             "tax" in tname
             or any("taxable" in h or "central_tax" in h or "cgst" in h or "igst" in h for h in headers)
             or _is_headerless_tax_summary_table(rows, headers)
         )
-        if is_tax_table:
+        has_item_cols = (
+            "tax" not in tname
+            and any(
+                h in headers
+                for h in ("description", "description_of_goods", "particulars", "item", "item_name", "products", "product", "qty", "quantity", "uom", "unit")
+            )
+        )
+        is_combined_item_tax_table = bool(has_tax_cue and has_item_cols and any(headers))
+        is_tax_table = bool(has_tax_cue and not is_combined_item_tax_table)
+        combined_tbl_taxes: list[TaxLine] = []
+        if is_tax_table or is_combined_item_tax_table:
             sig = _table_signature(headers, rows)
             if sig in seen_tax_signatures:
                 continue
@@ -812,8 +848,8 @@ def _parse_tables(
                             charges.append(ChargeOrDiscount(label=desc, amount=q2(amt)))
                     continue
 
-                if is_tax_table:
-                    if "total" in row_l:
+                if is_tax_table or is_combined_item_tax_table:
+                    if is_tax_table and "total" in row_l:
                         tv = to_decimal(row_map.get("taxable_value") or row_map.get("taxable_amount"))
                         if tv is None and not any(headers):
                             for cell in row_vals:
@@ -826,7 +862,7 @@ def _parse_tables(
                         if tv is not None and table_subtotal is None:
                             table_subtotal = tv
                         continue
-                    if not any(headers):
+                    if is_tax_table and not any(headers):
                         taxable_base, parsed_taxes = _parse_headerless_tax_row(row_vals)
                         has_pct = any(_is_percentage_cell(c) for c in row_vals)
                         if not has_pct and taxable_base is not None and tax_tbl_base_sum > Decimal("0.00") and abs(taxable_base - tax_tbl_base_sum) <= Decimal("0.05"):
@@ -837,7 +873,7 @@ def _parse_tables(
                         tax_lines.extend(parsed_taxes)
                         continue
                     taxable_base = to_decimal(row_map.get("taxable_value") or row_map.get("taxable_amount"))
-                    if taxable_base is not None:
+                    if taxable_base is not None and is_tax_table:
                         table_subtotal = (table_subtotal or Decimal("0.00")) + taxable_base
                     # Look for an explicit combined tax-slab rate column (e.g. 'Tax Rate': 'TAX @ 18%'); never treat unit-price 'Rate' as GST %
                     row_slab_rate: Optional[Decimal] = None
@@ -852,24 +888,26 @@ def _parse_tables(
                                 break
 
                     has_cgst_and_sgst = (
-                        any("cgst" in hk and "rate" not in hk and (to_decimal(row_vals[hi] if isinstance(row, list) and hi < len(row_vals) else row_map.get(hk)) or Decimal("0")) > 0 for hi, hk in enumerate(headers))
-                        and any(("sgst" in hk or "utgst" in hk) and "rate" not in hk and (to_decimal(row_vals[hi] if isinstance(row, list) and hi < len(row_vals) else row_map.get(hk)) or Decimal("0")) > 0 for hi, hk in enumerate(headers))
+                        any("cgst" in hk and not _is_tax_rate_header(headers_raw[hi] if hi < len(headers_raw) else hk, hk) and (to_decimal(row_vals[hi] if isinstance(row, list) and hi < len(row_vals) else row_map.get(hk)) or Decimal("0")) > 0 for hi, hk in enumerate(headers))
+                        and any(("sgst" in hk or "utgst" in hk) and not _is_tax_rate_header(headers_raw[hi] if hi < len(headers_raw) else hk, hk) and (to_decimal(row_vals[hi] if isinstance(row, list) and hi < len(row_vals) else row_map.get(hk)) or Decimal("0")) > 0 for hi, hk in enumerate(headers))
                     )
 
-                    # Look for CGST / SGST / IGST / CESS columns in tax summary row
+                    # Look for CGST / SGST / IGST / CESS columns in tax summary row (skip % rate columns cleanly)
                     for h_idx, hkey in enumerate(headers):
                         if "total" in hkey:
                             continue
+                        raw_hdr = headers_raw[h_idx] if h_idx < len(headers_raw) else hkey
                         cell_v = row_vals[h_idx] if isinstance(row, list) and h_idx < len(row_vals) else row_map.get(hkey)
                         t_col = _detect_tax_type(hkey.replace("_", " "))
-                        if t_col and "rate" not in hkey and "pct" not in hkey and not _is_percentage_cell(cell_v):
+                        is_rate_col = _is_tax_rate_header(raw_hdr, hkey)
+                        if t_col and not is_rate_col and not _is_percentage_cell(cell_v):
                             t_amt = to_decimal(cell_v)
                             if t_amt is not None and t_amt != Decimal("0"):
-                                rate_val = _extract_rate_pct(headers_raw[h_idx] if h_idx < len(headers_raw) else hkey)
+                                rate_val = _extract_rate_pct(raw_hdr)
                                 if rate_val is None and h_idx > 0:
                                     prev_h = headers[h_idx - 1]
                                     prev_raw = headers_raw[h_idx - 1] if h_idx - 1 < len(headers_raw) else prev_h
-                                    if "rate" in prev_h or "pct" in prev_h or "%" in prev_raw:
+                                    if _is_tax_rate_header(prev_raw, prev_h):
                                         prev_cell = row_vals[h_idx - 1] if isinstance(row, list) else row_map.get(prev_h)
                                         rate_val = _extract_rate_pct(str(prev_cell or "")) or to_decimal(prev_cell)
                                 if rate_val is None and row_slab_rate is not None:
@@ -877,15 +915,18 @@ def _parse_tables(
                                         rate_val = row_slab_rate / Decimal("2")
                                     elif t_col == "IGST":
                                         rate_val = row_slab_rate
-                                tax_lines.append(
-                                    TaxLine(
-                                        tax_type=t_col,
-                                        rate_pct=rate_val,
-                                        taxable_base=q2(taxable_base) if taxable_base is not None else None,
-                                        amount=q2(t_amt),
-                                    )
+                                t_obj = TaxLine(
+                                    tax_type=t_col,
+                                    rate_pct=rate_val,
+                                    taxable_base=q2(taxable_base) if taxable_base is not None else None,
+                                    amount=q2(t_amt),
                                 )
-                    continue
+                                if is_combined_item_tax_table:
+                                    combined_tbl_taxes.append(t_obj)
+                                else:
+                                    tax_lines.append(t_obj)
+                    if is_tax_table:
+                        continue
 
                 # Regular product/service line item row
                 desc = ""
@@ -909,7 +950,12 @@ def _parse_tables(
                     if text_cells:
                         desc = " ".join(text_cells)
                 amt = None
-                for k in ("amount", "net_amount", "line_total", "total", "taxable_value"):
+                amt_keys = (
+                    ("taxable_value", "taxable_amount", "amount", "net_amount", "line_total", "total")
+                    if is_combined_item_tax_table
+                    else ("amount", "net_amount", "line_total", "total", "taxable_value")
+                )
+                for k in amt_keys:
                     if row_map.get(k) not in ("", None):
                         amt = to_decimal(row_map[k])
                         if amt is not None:
@@ -960,6 +1006,16 @@ def _parse_tables(
                     tax_pct = _extract_rate_pct(
                         str(row_map.get("gst_rate") or row_map.get("tax_rate") or row_map.get("tax") or row_map.get("gst") or "")
                     )
+                    if tax_pct is None and is_combined_item_tax_table:
+                        row_tax_sum = Decimal("0.00")
+                        for hi, hk in enumerate(headers):
+                            rh = headers_raw[hi] if hi < len(headers_raw) else hk
+                            if _detect_tax_type(hk.replace("_", " ")) and _is_tax_rate_header(rh, hk):
+                                rv = to_decimal(row_vals[hi] if isinstance(row, list) and hi < len(row_vals) else row_map.get(hk))
+                                if rv is not None and rv > Decimal("0"):
+                                    row_tax_sum += rv
+                        if row_tax_sum > Decimal("0"):
+                            tax_pct = row_tax_sum
                     # Skip unlabeled subtotal/summary rows that only carry a trailing amount
                     if not desc and not hsn and qty is None and rate is None:
                         continue
@@ -976,6 +1032,30 @@ def _parse_tables(
                             amount=q2(amt) if amt is not None else Decimal("0.00"),
                         )
                     )
+
+        # Aggregate item-level GST lines by (tax_type, rate_pct) across combined tables so identical item rows are summed cleanly, not collapsed
+        if combined_tbl_taxes:
+            agg: dict[tuple[str, Optional[Decimal]], dict[str, Decimal]] = {}
+            agg_order: list[tuple[str, Optional[Decimal]]] = []
+            for tl in combined_tbl_taxes:
+                akey = (tl.tax_type, tl.rate_pct)
+                if akey not in agg:
+                    agg[akey] = {"amount": Decimal("0.00"), "base": Decimal("0.00"), "has_base": Decimal("0")}
+                    agg_order.append(akey)
+                agg[akey]["amount"] += tl.amount
+                if tl.taxable_base is not None:
+                    agg[akey]["base"] += tl.taxable_base
+                    agg[akey]["has_base"] = Decimal("1")
+            for akey in agg_order:
+                bucket = agg[akey]
+                tax_lines.append(
+                    TaxLine(
+                        tax_type=akey[0],
+                        rate_pct=akey[1],
+                        taxable_base=q2(bucket["base"]) if bucket["has_base"] > 0 else None,
+                        amount=q2(bucket["amount"]),
+                    )
+                )
 
     return line_items, tax_lines, charges, discounts, round_off, table_subtotal, table_total
 
@@ -1130,7 +1210,11 @@ def _classify_voucher_provisional(
         return "Debit Note", "medium", "Document title indicates Debit Note (provisional)", role_hint
     if "contra" in dt_l or "cash deposit" in raw_l or "cash withdrawal" in raw_l:
         return "Contra", "medium", "Cash/bank transfer cues detected (provisional)", role_hint
-    if "receipt" in dt_l or "receipt voucher" in raw_l:
+    has_tax_invoice_cue = "tax invoice" in dt_l or "tax invoice" in raw_l or "invoice" in dt_l
+    is_explicit_receipt = "receipt voucher" in dt_l or "receipt voucher" in raw_l or "cash receipt" in dt_l or "cash receipt" in raw_l
+    if ("receipt" in dt_l or "receipt voucher" in raw_l) and (
+        is_explicit_receipt or not (has_tax_invoice_cue and (is_buyer or is_seller))
+    ):
         return "Receipt", "medium", "Receipt cues detected (provisional)", role_hint
     if "payment" in dt_l or "payment voucher" in raw_l or "petty cash" in raw_l:
         return "Payment", "medium", "Payment voucher cues detected (provisional)", role_hint
@@ -1401,14 +1485,18 @@ def interpret_and_validate_accounting(
             amount_in_words_candidates.append((prio, val))
             continue
 
-        is_buyer_sec = any(b in sec for b in ("buyer", "customer", "billing", "billed_to", "consignee", "shipped_to"))
+        sec_norm = re.sub(r"[^a-z0-9]+", " ", sec).strip()
+        is_buyer_sec = any(
+            b in sec_norm
+            for b in ("buyer", "customer", "billing", "billed to", "bill to", "consignee", "shipped to", "ship to", "receiver", "recipient")
+        )
         if "gstin" in gkey:
             g_up = val.upper()
             if is_buyer_sec or "buyer" in gkey or "customer" in gkey:
                 buyer_gstin = _pick_preferred_gstin(buyer_gstin, g_up)
-            elif "seller" in sec or "supplier" in sec or "seller" in gkey or "supplier" in gkey:
+            elif "seller" in sec_norm or "supplier" in sec_norm or "seller" in gkey or "supplier" in gkey:
                 seller_gstin = _pick_preferred_gstin(seller_gstin, g_up)
-            elif not is_supporting_block and ("header" in sec or not generic_gstin):
+            elif not is_supporting_block and ("header" in sec_norm or not generic_gstin):
                 seller_gstin = _pick_preferred_gstin(seller_gstin, g_up)
             else:
                 generic_gstin = _pick_preferred_gstin(generic_gstin, g_up)
@@ -1429,6 +1517,16 @@ def interpret_and_validate_accounting(
             bool(_gkey_tokens & {"ref", "reference", "state", "code", "phone", "mobile", "email", "pan", "pin", "pincode", "contact", "person", "bank", "account", "ifsc", "swift", "branch"})
             or ("address" in _gkey_tokens and "name" not in _gkey_tokens)
         )
+        if (
+            is_buyer_sec
+            and (gkey == "name" or gkey.endswith("_name"))
+            and not any(ex in gkey for ex in ("state_name", "bank_name", "branch_name"))
+            and not _non_name_attr
+        ):
+            clean_buyer_val = _strip_ocr_annotations(val)
+            if clean_buyer_val and not _is_numeric_only_party(clean_buyer_val) and not buyer_name:
+                buyer_name = clean_buyer_val
+            continue
         if any(w in gkey for w in ("supplier", "seller", "vendor", "company_name", "from")) and not _non_name_attr:
             is_explicit_seller_key = any(w in gkey for w in ("supplier", "seller", "vendor"))
             clean_seller_val = _strip_ocr_annotations(val)

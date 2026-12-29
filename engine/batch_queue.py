@@ -1313,13 +1313,8 @@ def save_document_corrections(
         new_batch = copy.deepcopy(batch)
         new_item = next(it for it in new_batch["items"] if it["file_id"] == file_id)
         new_item["status"] = new_status
-        if mark_reviewed and isinstance(new_res.get("source_documents"), list):
-            for sd in new_res["source_documents"]:
-                if isinstance(sd, dict):
-                    sd["status"] = "reviewed"
-            for sib in new_batch["items"]:
-                if sib.get("consolidated_into") == file_id:
-                    sib["status"] = "reviewed"
+        if mark_reviewed:
+            _propagate_reviewed_status_to_lineage(new_res, new_batch, file_id)
 
         _commit_result_and_manifest_atomic(batch_id, file_id, new_res, new_batch)
         if batch_id in _BATCHES:
@@ -1352,6 +1347,52 @@ def save_document_corrections(
             audit_path=correction_audit_path,
         )
         return {"result": new_res, "status": new_status, "audit_event": audit_event}
+
+
+def _propagate_reviewed_status_to_lineage(
+    new_res: dict[str, Any],
+    new_batch: dict[str, Any],
+    root_id: str,
+) -> None:
+    """Propagate 'reviewed' status to all nested source_documents and merged descendants in the batch manifest."""
+    reviewed_ids: set[str] = {str(root_id)}
+    src_docs = new_res.get("source_documents")
+    if isinstance(src_docs, list):
+        for sd in src_docs:
+            if isinstance(sd, dict):
+                sd["status"] = "reviewed"
+                if sd.get("file_id"):
+                    reviewed_ids.add(str(sd["file_id"]))
+                if sd.get("voucher_id"):
+                    reviewed_ids.add(str(sd["voucher_id"]))
+
+    items = new_batch.get("items") or []
+    changed = True
+    while changed:
+        changed = False
+        for it in items:
+            fid = str(it.get("file_id") or "")
+            vid = str(it.get("voucher_id") or "")
+            cons_into = str(it.get("consolidated_into") or "")
+            merged_from = [str(m) for m in (it.get("merged_from") or []) if m]
+            if (fid in reviewed_ids or vid in reviewed_ids) and merged_from:
+                for m in merged_from:
+                    if m not in reviewed_ids:
+                        reviewed_ids.add(m)
+                        changed = True
+            if cons_into and cons_into in reviewed_ids:
+                for candidate in (fid, vid):
+                    if candidate and candidate not in reviewed_ids:
+                        reviewed_ids.add(candidate)
+                        changed = True
+
+    for it in items:
+        fid = str(it.get("file_id") or "")
+        vid = str(it.get("voucher_id") or "")
+        cons_into = str(it.get("consolidated_into") or "")
+        if fid in reviewed_ids or vid in reviewed_ids or (cons_into and cons_into in reviewed_ids):
+            if it.get("status") != "failed":
+                it["status"] = "reviewed"
 
 
 def mark_document_reviewed(
@@ -1398,13 +1439,7 @@ def mark_document_reviewed(
         new_batch = copy.deepcopy(batch)
         new_item = next(it for it in new_batch["items"] if it["file_id"] == file_id)
         new_item["status"] = "reviewed"
-        if isinstance(new_res.get("source_documents"), list):
-            for sd in new_res["source_documents"]:
-                if isinstance(sd, dict):
-                    sd["status"] = "reviewed"
-            for sib in new_batch["items"]:
-                if sib.get("consolidated_into") == file_id:
-                    sib["status"] = "reviewed"
+        _propagate_reviewed_status_to_lineage(new_res, new_batch, file_id)
 
         _commit_result_and_manifest_atomic(batch_id, file_id, new_res, new_batch)
         if batch_id in _BATCHES:
