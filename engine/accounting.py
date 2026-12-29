@@ -323,6 +323,12 @@ def _is_near_gstin_ocr_variant(a: str, b: str) -> bool:
     return sum(1 for x, y in zip(a, b) if x != y) <= 2
 
 
+def _doc_type_from_dict(d: dict[str, Any]) -> str:
+    dc = d.get("document_classification")
+    dc_type = dc.get("document_type") if isinstance(dc, dict) else ""
+    return str(d.get("document_type") or dc_type or "").strip()
+
+
 def _flatten_doc(extracted_doc: Optional[dict[str, Any]]) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], str]:
     """Read-only extraction of document_type, fields, tables, and raw_text without mutating input."""
     if not extracted_doc or not isinstance(extracted_doc, dict):
@@ -330,7 +336,11 @@ def _flatten_doc(extracted_doc: Optional[dict[str, Any]]) -> tuple[str, list[dic
     pages = extracted_doc.get("pages")
     # If already consolidated by transaction_grouping, preserve primary document fields & avoid duplicate supporting amounts
     if "primary_role" in extracted_doc and "supporting_documents" in extracted_doc:
-        raw_parts = [str((p.get("raw_ocr") or {}).get("raw_text") or "") for p in (pages or []) if isinstance(p, dict)]
+        raw_parts = [
+            str((p.get("raw_ocr") or {}).get("raw_text") or p.get("raw_ocr_text") or p.get("raw_text") or "")
+            for p in (pages or [])
+            if isinstance(p, dict)
+        ]
         if not any(raw_parts):
             top_rt = str(
                 (extracted_doc.get("raw_ocr") or {}).get("raw_text")
@@ -341,29 +351,29 @@ def _flatten_doc(extracted_doc: Optional[dict[str, Any]]) -> tuple[str, list[dic
             if top_rt:
                 raw_parts = [top_rt]
         return (
-            str(extracted_doc.get("document_type") or "Unknown"),
+            _doc_type_from_dict(extracted_doc) or "Unknown",
             list(extracted_doc.get("fields") or []),
             list(extracted_doc.get("tables") or []),
             "\n".join(rp for rp in raw_parts if rp),
         )
     if isinstance(pages, list) and pages:
-        doc_type = str(pages[0].get("document_type") or extracted_doc.get("document_type") or "Unknown")
+        doc_type = _doc_type_from_dict(pages[0]) or _doc_type_from_dict(extracted_doc) or "Unknown"
         fields: list[dict[str, Any]] = []
         tables: list[dict[str, Any]] = []
         raw_parts: list[str] = []
         for p in pages:
             fields.extend(p.get("fields") or [])
             tables.extend(p.get("tables") or [])
-            rt = (p.get("raw_ocr") or {}).get("raw_text") or ""
+            rt = (p.get("raw_ocr") or {}).get("raw_text") or p.get("raw_ocr_text") or p.get("raw_text") or ""
             if rt:
                 raw_parts.append(str(rt))
         return doc_type, fields, tables, "\n".join(raw_parts)
 
     return (
-        str(extracted_doc.get("document_type") or "Unknown"),
+        _doc_type_from_dict(extracted_doc) or "Unknown",
         list(extracted_doc.get("fields") or []),
         list(extracted_doc.get("tables") or []),
-        str((extracted_doc.get("raw_ocr") or {}).get("raw_text") or ""),
+        str((extracted_doc.get("raw_ocr") or {}).get("raw_text") or extracted_doc.get("raw_ocr_text") or extracted_doc.get("raw_text") or ""),
     )
 
 
@@ -1053,7 +1063,8 @@ def _normalize_company_for_match(name: str) -> str:
     s = (name or "").lower()
     s = re.sub(r"\bm\s*/\s*s\.?\b", " ", s)
     s = re.sub(r"[^a-z0-9\s]", " ", s)
-    repl = {"pvt": "private", "ltd": "limited", "co": "company"}
+    s = re.sub(r"\bpvt\s*ltd\b", " private limited ", s)
+    repl = {"pvt": "private", "priv": "private", "ltd": "limited", "co": "company", "inc": "incorporated", "corp": "corporation"}
     raw_tokens = [repl.get(t, t) for t in s.split() if t]
     # Merge consecutive single-letter tokens (e.g. 'r l t' -> 'rlt')
     merged: list[str] = []

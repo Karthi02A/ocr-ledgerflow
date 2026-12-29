@@ -76,22 +76,99 @@ def build_voucher_xml_with_marker(
     reference: str = "",
     use_reference_field: bool = True,
     objview: str = "",
+    inventory_entries: Optional[list[dict[str, Any]]] = None,
 ) -> str:
     """
     Build TallyPrime Create XML preserving original narration.
     Places marker in <REFERENCE> by default; appends to <NARRATION> only if use_reference_field=False.
+    When inventory_entries is provided for Purchase/Sales/Debit/Credit Note, emits Invoice Voucher View
+    with ALLINVENTORYENTRIES.LIST so product details appear in Tally's Day Book.
     """
     ref_val = f"{reference.strip()} | {voucher_uid}".strip(" |") if reference.strip() else voucher_uid
     final_ref = ref_val if use_reference_field else reference.strip()
     final_narration = narration.strip() if use_reference_field else f"{narration.strip()} [ID:{voucher_uid}]".strip()
 
+    clean_inv_entries = [ie for ie in (inventory_entries or []) if isinstance(ie, dict) and str(ie.get("stock_item_name") or "").strip()]
+    v_low = voucher_type.strip().lower()
+    use_invoice_view = bool(clean_inv_entries) and v_low in ("purchase", "sales", "debit note", "credit note")
+    is_purchase_side = v_low in ("purchase", "debit note")
+
+    inv_covered_remaining: dict[str, float] = {}
+    inv_xml_blocks: list[str] = []
+    if use_invoice_view:
+        objview = "Invoice Voucher View"
+        deemed_inv = "Yes" if is_purchase_side else "No"
+        for ie in clean_inv_entries:
+            sname = escape(str(ie["stock_item_name"]).strip())
+            lname = str(ie.get("ledger_name") or "").strip()
+            amt_abs = abs(float(ie.get("amount") or 0.0))
+            if lname and amt_abs > 0.0:
+                lkey = lname.lower()
+                inv_covered_remaining[lkey] = inv_covered_remaining.get(lkey, 0.0) + amt_abs
+            signed_amt = -amt_abs if is_purchase_side else amt_abs
+            qty_val = float(ie.get("quantity") or 1.0)
+            unit_str = str(ie.get("unit") or "").strip()
+            qty_txt = f"{qty_val:g} {unit_str}".strip() if unit_str else f"{qty_val:g}"
+            rate_val = float(ie.get("rate") or (amt_abs / qty_val if qty_val else amt_abs))
+            rate_txt = f"{rate_val:.2f}/{unit_str}" if unit_str else f"{rate_val:.2f}"
+            acc_alloc = ""
+            if lname:
+                acc_alloc = f"""
+              <ACCOUNTINGALLOCATIONS.LIST>
+                <LEDGERNAME>{escape(lname)}</LEDGERNAME>
+                <ISDEEMEDPOSITIVE>{deemed_inv}</ISDEEMEDPOSITIVE>
+                <AMOUNT>{signed_amt:.2f}</AMOUNT>
+              </ACCOUNTINGALLOCATIONS.LIST>"""
+            inv_xml_blocks.append(
+                f"""            <ALLINVENTORYENTRIES.LIST>
+              <STOCKITEMNAME>{sname}</STOCKITEMNAME>
+              <ISDEEMEDPOSITIVE>{deemed_inv}</ISDEEMEDPOSITIVE>
+              <RATE>{escape(rate_txt)}</RATE>
+              <AMOUNT>{signed_amt:.2f}</AMOUNT>
+              <ACTUALQTY>{escape(qty_txt)}</ACTUALQTY>
+              <BILLEDQTY>{escape(qty_txt)}</BILLEDQTY>
+              <BATCHALLOCATIONS.LIST>
+                <GODOWNNAME>Main Location</GODOWNNAME>
+                <BATCHNAME>Primary Batch</BATCHNAME>
+                <AMOUNT>{signed_amt:.2f}</AMOUNT>
+                <ACTUALQTY>{escape(qty_txt)}</ACTUALQTY>
+                <BILLEDQTY>{escape(qty_txt)}</BILLEDQTY>
+              </BATCHALLOCATIONS.LIST>{acc_alloc}
+            </ALLINVENTORYENTRIES.LIST>"""
+            )
+
     entries_xml = []
     clean_ref_bill = reference.strip()
-    is_bill_wise_vtype = voucher_type.strip().lower() in ("purchase", "sales", "debit note", "credit note")
-    for e in ledger_entries:
-        lname = escape(str(e["ledger_name"]))
-        deemed = "Yes" if str(e["is_deemed_positive"]).lower() == "yes" else "No"
+    is_bill_wise_vtype = v_low in ("purchase", "sales", "debit note", "credit note")
+    ordered_entries = (
+        sorted(ledger_entries, key=lambda item: (0 if item.get("is_party_ledger") else 1))
+        if use_invoice_view
+        else ledger_entries
+    )
+    ledger_list_tag = "LEDGERENTRIES.LIST" if use_invoice_view else "ALLLEDGERENTRIES.LIST"
+    for e in ordered_entries:
+        raw_lname = str(e["ledger_name"]).strip()
         amt = float(e["amount"])
+        # In Invoice Voucher View, subtract inventory-allocated amounts per ledger while retaining any non-inventory residual (e.g. mixed service+stock lines).
+        if use_invoice_view and not e.get("is_party_ledger"):
+            e_role = str(e.get("role") or "").lower()
+            lkey = raw_lname.lower()
+            rem_inv = inv_covered_remaining.get(lkey, 0.0)
+            if e_role in ("", "expense_or_purchase", "income_or_sales") and rem_inv > 0.0:
+                abs_row = abs(amt)
+                deduct = min(abs_row, rem_inv)
+                inv_covered_remaining[lkey] = max(0.0, rem_inv - deduct)
+                residual_abs = round(abs_row - deduct, 2)
+                if residual_abs <= 0.005:
+                    continue
+                amt = -residual_abs if amt < 0 else residual_abs
+        lname = escape(raw_lname)
+        if use_invoice_view and not e.get("is_party_ledger"):
+            # In Invoice Voucher View, non-party lines share the item section's deemed direction so
+            # negative round-off / discounts (credit on Purchase, debit on Sales) display with '-' cleanly.
+            deemed = "Yes" if is_purchase_side else "No"
+        else:
+            deemed = "Yes" if str(e["is_deemed_positive"]).lower() == "yes" else "No"
         party_line = "\n              <ISPARTYLEDGER>Yes</ISPARTYLEDGER>" if e.get("is_party_ledger") else ""
         bill_alloc_xml = ""
         if e.get("is_party_ledger") and clean_ref_bill and is_bill_wise_vtype:
@@ -103,16 +180,18 @@ def build_voucher_xml_with_marker(
                 f"\n              </BILLALLOCATIONS.LIST>"
             )
         entries_xml.append(
-            f"""            <ALLLEDGERENTRIES.LIST>
+            f"""            <{ledger_list_tag}>
               <LEDGERNAME>{lname}</LEDGERNAME>
               <ISDEEMEDPOSITIVE>{deemed}</ISDEEMEDPOSITIVE>{party_line}
               <AMOUNT>{amt:.2f}</AMOUNT>{bill_alloc_xml}
-            </ALLLEDGERENTRIES.LIST>"""
+            </{ledger_list_tag}>"""
         )
 
     party_tag = f"\n            <PARTYLEDGERNAME>{escape(party_ledger.strip())}</PARTYLEDGERNAME>" if party_ledger.strip() else ""
     ref_tag = f"\n            <REFERENCE>{escape(final_ref)}</REFERENCE>" if final_ref else ""
+    isinvoice_tag = "\n            <ISINVOICE>Yes</ISINVOICE>" if use_invoice_view else ""
     objview_attr = f' OBJVIEW="{escape(objview.strip())}"' if objview.strip() else ""
+    inv_section = ("\n" + "\n".join(inv_xml_blocks)) if inv_xml_blocks else ""
     return f"""<ENVELOPE>
   <HEADER>
     <TALLYREQUEST>Import Data</TALLYREQUEST>
@@ -129,9 +208,9 @@ def build_voucher_xml_with_marker(
         <TALLYMESSAGE xmlns:UDF="TallyUDF">
           <VOUCHER VCHTYPE="{escape(voucher_type)}" ACTION="Create"{objview_attr}>
             <DATE>{escape(date)}</DATE>
-            <VOUCHERTYPENAME>{escape(voucher_type)}</VOUCHERTYPENAME>{party_tag}{ref_tag}
+            <VOUCHERTYPENAME>{escape(voucher_type)}</VOUCHERTYPENAME>{party_tag}{ref_tag}{isinvoice_tag}
             <NARRATION>{escape(final_narration)}</NARRATION>
-{chr(10).join(entries_xml)}
+{chr(10).join(entries_xml)}{inv_section}
           </VOUCHER>
         </TALLYMESSAGE>
       </REQUESTDATA>
@@ -181,15 +260,26 @@ def _write_store(store_path: Path, data: dict[str, Any]) -> None:
     store_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
+def _extract_cmpinfo_voucher_count(root: Any) -> int:
+    el = root.find("./BODY/DESC/CMPINFO/VOUCHER")
+    if el is not None and el.text and el.text.strip().isdigit():
+        return int(el.text.strip())
+    return 0
+
+
 def query_daybook_vouchers(
     company_name: str,
     date: str,
     post_fn: Callable[[str], dict[str, Any]] = post_tally_xml,
+    voucher_type: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Read-only server-side date-filtered Voucher Collection export.
     Uses TDL <FILTERS> ($Date = $$Date:"YYYYMMDD") + <FETCH>ALLLEDGERENTRIES.*</FETCH>.
     Parses strictly ./BODY/DATA/COLLECTION/VOUCHER so <CMPINFO><VOUCHER> is ignored.
+    When live Tally reports existing vouchers in <CMPINFO><VOUCHER> (>0) yet returns an
+    empty Collection (which TallyPrime does for Item Invoices / alternate period views),
+    falls back to a date-bounded Voucher Register export for `voucher_type`.
     """
     target_date = date.replace("-", "").strip()
     if len(target_date) != 8 or not target_date.isdigit():
@@ -232,6 +322,40 @@ def query_daybook_vouchers(
 
     raw_vouchers = [element_to_dict(el) for el in collection_el.findall("VOUCHER")]
     vouchers = [v for v in raw_vouchers if str(v.get("DATE") or "").strip() == target_date]
+    if vouchers:
+        return {"ok": True, "error": None, "vouchers": vouchers}
+
+    # Live TallyPrime may return empty <COLLECTION> for Item Invoices even though <CMPINFO><VOUCHER> > 0.
+    vch_type_clean = (voucher_type or "").strip()
+    if _extract_cmpinfo_voucher_count(res["root"]) > 0 and vch_type_clean:
+        reg_req = f"""<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>EXPORT</TALLYREQUEST>
+    <TYPE>Data</TYPE>
+    <ID>Voucher Register</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVCURRENTCOMPANY>{escape(company_name)}</SVCURRENTCOMPANY>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+        <VoucherTypeName>{escape(vch_type_clean)}</VoucherTypeName>
+        <SVFROMDATE>{target_date}</SVFROMDATE>
+        <SVTODATE>{target_date}</SVTODATE>
+      </STATICVARIABLES>
+    </DESC>
+  </BODY>
+</ENVELOPE>"""
+        reg_res = post_fn(reg_req)
+        if reg_res.get("ok") and reg_res.get("root") is not None:
+            reg_vouchers = [
+                element_to_dict(el)
+                for el in reg_res["root"].findall("./BODY/DATA/TALLYMESSAGE/VOUCHER")
+            ]
+            vouchers = [v for v in reg_vouchers if str(v.get("DATE") or "").strip() == target_date]
+            return {"ok": True, "error": None, "vouchers": vouchers}
+
     return {"ok": True, "error": None, "vouchers": vouchers}
 
 
@@ -329,6 +453,7 @@ def submit_voucher_idempotent(
     ledger_entries: list[dict[str, Any]],
     reference: str = "",
     objview: str = "",
+    inventory_entries: Optional[list[dict[str, Any]]] = None,
     execute: bool = False,
     store_path: Path = DEFAULT_STORE_PATH,
     post_fn: Callable[[str], dict[str, Any]] = post_tally_xml,
@@ -361,7 +486,7 @@ def submit_voucher_idempotent(
                 return {"voucher_uid": voucher_uid, "action": "BLOCKED_IN_PROGRESS", "state": st, "record": existing}
 
         # Read-only Day Book pre-check before any Create
-        db = query_daybook_vouchers(company_name, date, post_fn=post_fn)
+        db = query_daybook_vouchers(company_name, date, post_fn=post_fn, voucher_type=voucher_type)
         if not db["ok"]:
             record = {
                 "voucher_uid": voucher_uid,
@@ -422,6 +547,7 @@ def submit_voucher_idempotent(
             voucher_uid=voucher_uid,
             reference=reference,
             objview=objview,
+            inventory_entries=inventory_entries,
         )
         res = post_fn(import_xml)
         err_str = str(res.get("error") or "")
@@ -468,7 +594,7 @@ def recover_uncertain(
         if not existing or existing.get("state") != STATE_UNCERTAIN_TIMEOUT:
             return {"voucher_uid": voucher_uid, "state": existing.get("state") if existing else "NOT_FOUND", "action": "NO_RECOVERY_NEEDED"}
 
-        db = query_daybook_vouchers(company_name, date, post_fn=post_fn)
+        db = query_daybook_vouchers(company_name, date, post_fn=post_fn, voucher_type=voucher_type)
         if not db["ok"]:
             # Retain UNCERTAIN_TIMEOUT; never blindly retry
             existing["last_recovery_error"] = db["error"]

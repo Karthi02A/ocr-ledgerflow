@@ -17,6 +17,7 @@ from engine.accounting import (
     to_decimal,
     validate_gstin_structure,
 )
+from engine.item_classifier import classify_and_map_line_item, classify_item_nature
 from engine.transaction_grouping import (
     PRIMARY_ACCOUNTING_ROLES,
     classify_page_role,
@@ -41,6 +42,7 @@ from ledger_mapper import (  # noqa: E402
     map_unit_name,
     normalize_ledger_name,
     save_approved_mapping,
+    save_approved_stock_item_mapping,
 )
 from master_sync import DEFAULT_SNAPSHOT_PATH, load_snapshot, sync_masters  # noqa: E402
 from tally_client import build_ledger_create_xml, post_tally_xml  # noqa: E402
@@ -545,6 +547,7 @@ _NARRATION_BOILERPLATE_MARKERS = (
     "received on ",
     "material received",
     "checked by ",
+    "to be continued",
 )
 
 
@@ -886,6 +889,7 @@ def prepare_accounting_proposal(
     voucher_type_override: Optional[str] = None,
     party_ledger_override: Optional[str] = None,
     counter_ledger_override: Optional[str] = None,
+    item_ledger_overrides: Optional[dict[str, str]] = None,
     narration_override: Optional[str] = None,
     date_decision: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
@@ -1134,6 +1138,32 @@ def prepare_accounting_proposal(
                         primary_map = alt_map
                         primary_role = alt_role
 
+                if (
+                    primary_map.get("match_status") == "UNMATCHED"
+                    and primary_role == "party"
+                    and not party_ledger_override
+                    and snapshot
+                ):
+                    compat_pr = _compatible_ledgers(snapshot, vtype, "party")
+                    expected_ctrl = (
+                        {"sundry creditors", "creditors", "trade payables", "accounts payable"}
+                        if v_low == "payment"
+                        else {"sundry debtors", "debtors", "trade receivables", "accounts receivable"}
+                    )
+                    if len(compat_pr) == 1 and normalize_ledger_name(compat_pr[0].get("ledger_name", "")) in expected_ctrl:
+                        ctrl = compat_pr[0]
+                        primary_map = {
+                            "extracted_name": party_raw or ctrl["ledger_name"],
+                            "matched_ledger": ctrl["ledger_name"],
+                            "matched_parent_group": ctrl["parent_group"],
+                            "match_method": "standard_control_ledger",
+                            "match_status": "MATCHED",
+                            "confidence_score": 0.92,
+                            "reason": f"Mapped to standard control ledger '{ctrl['ledger_name']}'; party '{party_raw}' preserved in Reference & Narration.",
+                            "alternative_candidates": [],
+                            "requires_human_approval": False,
+                        }
+
                 if v_low == "payment":
                     ledger_rows.append(_row_from_map(primary_map, party_raw, total_dec, Decimal("0.00"), is_party=True, role_tag=primary_role))
                     ledger_rows.append(_row_from_map(settlement_map, counter_ledger_override or "", Decimal("0.00"), total_dec, role_tag="settlement"))
@@ -1153,19 +1183,102 @@ def prepare_accounting_proposal(
                 approved_mappings=approved_mappings,
                 extracted_gstin=party_gstin,
             )
+            if party_map.get("match_status") == "UNMATCHED" and not party_ledger_override and snapshot:
+                compat_party = _compatible_ledgers(snapshot, vtype, "party")
+                _CTRL_NAMES = {
+                    "sundry creditors", "sundry debtors", "creditors", "debtors",
+                    "trade payables", "trade receivables", "accounts payable", "accounts receivable",
+                }
+                if len(compat_party) == 1 and normalize_ledger_name(compat_party[0].get("ledger_name", "")) in _CTRL_NAMES:
+                    ctrl = compat_party[0]
+                    party_map = {
+                        "extracted_name": party_raw or ctrl["ledger_name"],
+                        "matched_ledger": ctrl["ledger_name"],
+                        "matched_parent_group": ctrl["parent_group"],
+                        "match_method": "standard_control_ledger",
+                        "match_status": "MATCHED",
+                        "confidence_score": 0.92,
+                        "reason": f"Mapped to standard control ledger '{ctrl['ledger_name']}'; party '{party_raw}' preserved in Reference & Narration.",
+                        "alternative_candidates": [],
+                        "requires_human_approval": False,
+                    }
+
+            item_ov_map = item_ledger_overrides if isinstance(item_ledger_overrides, dict) else {}
+            line_items_acc = interp.get("line_items") or []
+            item_classifications: list[dict[str, Any]] = []
+            if snapshot and line_items_acc and not counter_ledger_override:
+                for idx_li, li in enumerate(line_items_acc, start=1):
+                    if not isinstance(li, dict):
+                        continue
+                    li_amt = to_decimal(li.get("amount"))
+                    cls_res = classify_and_map_line_item(
+                        description=str(li.get("description") or "").strip(),
+                        hsn=str(li.get("hsn_sac") or li.get("hsn") or "").strip(),
+                        unit=str(li.get("unit") or "").strip(),
+                        amount=li_amt,
+                        voucher_type=vtype,
+                        snapshot=snapshot,
+                        approved_mappings=approved_mappings,
+                        override_ledger=item_ov_map.get(str(idx_li)),
+                    )
+                    cls_res["line_no"] = idx_li
+                    cls_res["amount"] = q2(li_amt) if li_amt is not None else Decimal("0.00")
+                    item_classifications.append(cls_res)
+
             counter_map = _pick_dynamic_ledger(
                 snapshot=snapshot,
                 voucher_type=vtype,
                 role=counter_role,
                 override_name=counter_ledger_override,
                 approved_mappings=approved_mappings,
-                hint_terms=[li.get("description", "") for li in (interp.get("line_items") or [])],
+                hint_terms=[li.get("description", "") for li in line_items_acc],
             )
             selected_counter_ledger = counter_map.get("matched_ledger") or counter_ledger_override or ""
 
             if base_dec is not None and base_dec > Decimal("0.00"):
-                dr, cr = (base_dec, Decimal("0.00")) if is_purchase_side else (Decimal("0.00"), base_dec)
-                ledger_rows.append(_row_from_map(counter_map, counter_ledger_override or "", dr, cr, role_tag=counter_role))
+                # Group per-item CapEx/OpEx ledger allocations when all line items have positive amounts
+                use_item_split = (
+                    not counter_ledger_override
+                    and len(item_classifications) >= 1
+                    and all(ic["amount"] > Decimal("0.00") and ic.get("mapping") for ic in item_classifications)
+                )
+                grouped_item_buckets: list[tuple[dict[str, Any], Decimal]] = []
+                if use_item_split:
+                    bucket_map: dict[tuple[str, str], dict[str, Any]] = {}
+                    for ic in item_classifications:
+                        lname = str(ic.get("ledger") or "").strip()
+                        mstat = str(ic.get("match_status") or "UNMATCHED")
+                        bkey = (lname, mstat) if lname else (f"__unmatched_{ic['line_no']}", mstat)
+                        if bkey not in bucket_map:
+                            bucket_map[bkey] = {"map": ic["mapping"], "amt": Decimal("0.00")}
+                        bucket_map[bkey]["amt"] += ic["amount"]
+                    grouped_item_buckets = [(v["map"], q2(v["amt"])) for v in bucket_map.values()]
+                    sum_grouped = q2(sum((amt for _, amt in grouped_item_buckets), Decimal("0.00")))
+                    # Only use multi-bucket split when item totals align with base_dec (within ₹1 rounding/discount tolerance)
+                    if abs(base_dec - sum_grouped) <= Decimal("1.00") and len(grouped_item_buckets) >= 1:
+                        delta = q2(base_dec - sum_grouped)
+                        if delta != Decimal("0.00"):
+                            max_i = max(range(len(grouped_item_buckets)), key=lambda i: grouped_item_buckets[i][1])
+                            m_top, a_top = grouped_item_buckets[max_i]
+                            grouped_item_buckets[max_i] = (m_top, q2(a_top + delta))
+                    else:
+                        grouped_item_buckets = []
+
+                if len(grouped_item_buckets) >= 2:
+                    selected_counter_ledger = grouped_item_buckets[0][0].get("matched_ledger") or selected_counter_ledger
+                    for b_map, b_amt in grouped_item_buckets:
+                        if b_amt <= Decimal("0.00"):
+                            continue
+                        dr, cr = (b_amt, Decimal("0.00")) if is_purchase_side else (Decimal("0.00"), b_amt)
+                        ledger_rows.append(_row_from_map(b_map, b_map.get("matched_ledger") or "", dr, cr, role_tag=counter_role))
+                elif len(grouped_item_buckets) == 1 and grouped_item_buckets[0][0].get("match_status") == "MATCHED":
+                    single_map = grouped_item_buckets[0][0]
+                    selected_counter_ledger = single_map.get("matched_ledger") or selected_counter_ledger
+                    dr, cr = (base_dec, Decimal("0.00")) if is_purchase_side else (Decimal("0.00"), base_dec)
+                    ledger_rows.append(_row_from_map(single_map, selected_counter_ledger, dr, cr, role_tag=counter_role))
+                else:
+                    dr, cr = (base_dec, Decimal("0.00")) if is_purchase_side else (Decimal("0.00"), base_dec)
+                    ledger_rows.append(_row_from_map(counter_map, counter_ledger_override or "", dr, cr, role_tag=counter_role))
 
             for tl in tax_lines:
                 t_type = str(tl.get("tax_type") or "TAX")
@@ -1383,7 +1496,8 @@ def prepare_accounting_proposal(
     if line_items_list:
         desc_lines = str((line_items_list[0] or {}).get("description") or "").splitlines()
         first_item_desc = desc_lines[0].strip() if desc_lines else ""
-    base_narr = f"{vtype} - {party_raw}".strip() if party_raw else str(vtype or "").strip()
+    party_gst_note = f" ({party_gstin})" if party_gstin and party_raw and party_raw.strip().lower() in ("sundry creditors", "sundry debtors") else (f" ({party_gstin})" if party_gstin else "")
+    base_narr = f"{vtype} - {party_raw}{party_gst_note if ledger_rows and any((r.get('mapping') or {}).get('match_method') == 'standard_control_ledger' for r in ledger_rows) else ''}".strip() if party_raw else str(vtype or "").strip()
     extra_parts = [base_narr] if base_narr else []
     if inv_ref:
         extra_parts.append(f"Ref: {inv_ref}")
@@ -1396,7 +1510,17 @@ def prepare_accounting_proposal(
     clean_narr_override = (narration_override or "").strip()
     proposed_narration = clean_narr_override or extracted_narration or fallback_narration
     tally_capabilities = get_tally_capabilities(snapshot, vtype, has_tax_lines=bool(tax_lines))
-    stock_item_rows = _map_extracted_line_items(interp, snapshot)
+    stock_item_rows = _map_extracted_line_items(interp, snapshot, approved_mappings=approved_mappings)
+    cls_by_line = {ic["line_no"]: ic for ic in locals().get("item_classifications", [])}
+    for srow in stock_item_rows:
+        ic = cls_by_line.get(srow.get("line_no"))
+        if ic:
+            srow["expenditure_type"] = ic.get("expenditure_type")
+            srow["expenditure_reason"] = ic.get("expenditure_reason")
+            srow["assigned_ledger"] = ic.get("ledger")
+            srow["assigned_group"] = ic.get("parent_group")
+            srow["ledger_match_status"] = ic.get("match_status")
+            srow["ledger_reason"] = ic.get("reason")
 
     return {
         "batch_id": batch_id,
@@ -1525,6 +1649,7 @@ def get_tally_capabilities(
 def _map_extracted_line_items(
     interp: dict[str, Any],
     snapshot: Optional[dict[str, Any]],
+    approved_mappings: Optional[dict[str, Any]] = None,
 ) -> list[dict[str, Any]]:
     """Map OCR-extracted line items against synced Tally stock items and units without modifying OCR data."""
     rows: list[dict[str, Any]] = []
@@ -1532,17 +1657,36 @@ def _map_extracted_line_items(
         if not isinstance(li, dict):
             continue
         desc = str(li.get("description") or "").strip()
+        hsn_val = str(li.get("hsn_sac") or li.get("hsn") or "").strip()
         qty = li.get("quantity")
         unit = str(li.get("unit") or "").strip()
         rate = li.get("rate")
         amount = li.get("amount")
-        si_map = map_stock_item_name(desc, snapshot)
+        item_nature, nature_reason = classify_item_nature(desc, hsn_sac=hsn_val, unit=unit)
+        if item_nature == "SERVICE":
+            si_map = {
+                "extracted_name": desc,
+                "matched_stock_item": None,
+                "matched_parent_group": None,
+                "base_units": "",
+                "match_method": "service_accounting_only",
+                "match_status": "SERVICE_NO_STOCK",
+                "confidence_score": 1.0,
+                "reason": nature_reason,
+                "alternative_candidates": [],
+                "requires_human_approval": False,
+            }
+        else:
+            si_map = map_stock_item_name(desc, snapshot, approved_mappings=approved_mappings)
         u_map = map_unit_name(unit, snapshot)
         rows.append(
             {
                 "line_no": idx,
                 "description": desc,
-                "hsn": str(li.get("hsn") or "").strip(),
+                "hsn": hsn_val,
+                "hsn_sac": hsn_val,
+                "item_nature": item_nature,
+                "item_nature_reason": nature_reason,
                 "quantity": qty,
                 "unit": unit,
                 "rate": rate,
@@ -2083,6 +2227,112 @@ def _allowed_roles_for_confirm_entry(voucher_type: str, is_party: bool, side: st
     return ("party", "settlement", "expense_or_purchase", "income_or_sales", "tax")
 
 
+def validate_inventory_entries_submission(
+    inventory_entries: Optional[list[dict[str, Any]]],
+    *,
+    snapshot: Optional[dict[str, Any]],
+    voucher_type: str,
+    ledger_entries: list[dict[str, Any]],
+    require_synced_masters: bool = True,
+) -> list[dict[str, Any]]:
+    """
+    Validate submitted inventory_entries against synced Tally masters, units, quantities/amounts,
+    and corresponding accounting ledger allocations before confirmation or XML generation.
+    """
+    clean_entries = [
+        ie for ie in (inventory_entries or [])
+        if isinstance(ie, dict) and str(ie.get("stock_item_name") or "").strip()
+    ]
+    if not clean_entries:
+        return []
+
+    v_low = str(voucher_type or "").strip().lower()
+    if v_low not in ("purchase", "sales", "debit note", "credit note"):
+        raise ValueError(f"Inventory Stock Items are not supported on '{voucher_type}' vouchers.")
+
+    is_purchase_side = v_low in ("purchase", "debit note")
+    expected_deemed = "yes" if is_purchase_side else "no"
+    ledger_totals_by_low: dict[str, Decimal] = {}
+    for le in ledger_entries or []:
+        if not isinstance(le, dict) or le.get("is_party_ledger"):
+            continue
+        if str(le.get("is_deemed_positive") or "").strip().lower() != expected_deemed:
+            continue
+        lname_l = str(le.get("ledger_name") or "").strip().lower()
+        amt_d = q2(abs(to_decimal(le.get("amount")) or Decimal("0.00")))
+        if lname_l and amt_d > Decimal("0.00"):
+            ledger_totals_by_low[lname_l] = q2(ledger_totals_by_low.get(lname_l, Decimal("0.00")) + amt_d)
+
+    snap_items = {
+        str(si.get("stock_item_name") or "").strip().lower(): str(si.get("stock_item_name") or "").strip()
+        for si in ((snapshot or {}).get("stock_items") or [])
+        if si.get("stock_item_name")
+    }
+    snap_units = {
+        str(u.get("unit_name") or "").strip().lower(): str(u.get("unit_name") or "").strip()
+        for u in ((snapshot or {}).get("units") or [])
+        if u.get("unit_name")
+    }
+
+    allocated_by_ledger: dict[str, Decimal] = {}
+    normalized_out: list[dict[str, Any]] = []
+    for idx, ie in enumerate(clean_entries, start=1):
+        raw_sname = str(ie.get("stock_item_name") or "").strip()
+        if require_synced_masters and snapshot and snap_items:
+            if raw_sname.lower() not in snap_items:
+                raise ValueError(f"Inventory item #{idx} '{raw_sname}' does not exist in synced Tally Stock Items.")
+            canon_sname = snap_items[raw_sname.lower()]
+        elif require_synced_masters and snapshot and not snap_items:
+            raise ValueError(f"Inventory item #{idx} '{raw_sname}' cannot be posted because the synced Tally company has 0 Stock Items.")
+        else:
+            canon_sname = snap_items.get(raw_sname.lower(), raw_sname)
+
+        raw_unit = str(ie.get("unit") or "").strip()
+        if require_synced_masters and raw_unit and snapshot and snap_units:
+            if raw_unit.lower() not in snap_units:
+                raise ValueError(f"Inventory item '{canon_sname}' references unit '{raw_unit}' not found in synced Tally Units.")
+            canon_unit = snap_units[raw_unit.lower()]
+        else:
+            canon_unit = snap_units.get(raw_unit.lower(), raw_unit)
+
+        qty_d = to_decimal(ie.get("quantity"))
+        amt_d = to_decimal(ie.get("amount"))
+        rate_d = to_decimal(ie.get("rate")) if ie.get("rate") is not None else None
+        if qty_d is None or not qty_d.is_finite() or qty_d <= Decimal("0"):
+            raise ValueError(f"Inventory item '{canon_sname}' must have a positive numeric quantity.")
+        if amt_d is None or not amt_d.is_finite() or amt_d <= Decimal("0"):
+            raise ValueError(f"Inventory item '{canon_sname}' must have a positive numeric amount.")
+        if rate_d is not None and (not rate_d.is_finite() or rate_d < Decimal("0")):
+            raise ValueError(f"Inventory item '{canon_sname}' has invalid rate '{ie.get('rate')}'.")
+
+        alloc_ledger = str(ie.get("ledger_name") or "").strip()
+        if alloc_ledger:
+            if alloc_ledger.lower() not in ledger_totals_by_low:
+                raise ValueError(
+                    f"Inventory item '{canon_sname}' ledger '{alloc_ledger}' does not match any submitted {voucher_type} accounting entry."
+                )
+            allocated_by_ledger[alloc_ledger.lower()] = q2(
+                allocated_by_ledger.get(alloc_ledger.lower(), Decimal("0.00")) + q2(amt_d)
+            )
+
+        item_out = dict(ie)
+        item_out["stock_item_name"] = canon_sname
+        item_out["unit"] = canon_unit
+        item_out["quantity"] = float(qty_d)
+        item_out["amount"] = float(q2(amt_d))
+        if rate_d is not None:
+            item_out["rate"] = float(q2(rate_d))
+        normalized_out.append(item_out)
+
+    for lkey, alloc_amt in allocated_by_ledger.items():
+        ledg_amt = ledger_totals_by_low.get(lkey, Decimal("0.00"))
+        if alloc_amt - ledg_amt > Decimal("0.01"):
+            raise ValueError(
+                f"Inventory allocation sum ({float(alloc_amt):.2f}) for ledger '{lkey}' exceeds submitted ledger amount ({float(ledg_amt):.2f})."
+            )
+    return normalized_out
+
+
 def validate_confirm_submission(
     *,
     batch_id: str,
@@ -2101,6 +2351,8 @@ def validate_confirm_submission(
     save_alias_target_ledger: Optional[str] = None,
     save_alias_role: str = "party",
     approved_aliases: Optional[list[dict[str, Any]]] = None,
+    approved_stock_aliases: Optional[list[dict[str, Any]]] = None,
+    inventory_entries: Optional[list[dict[str, Any]]] = None,
     actor: str = "reviewer",
     date_decision: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
@@ -2176,6 +2428,13 @@ def validate_confirm_submission(
     if not has_dr or not has_cr or dr_dec <= Decimal("0.00") or abs(dr_dec - cr_dec) > Decimal("0.01"):
         raise ValueError(f"Voucher entries must balance within 0.01 tolerance (Dr={float(dr_dec):.2f}, Cr={float(cr_dec):.2f}).")
 
+    normalized_inv = validate_inventory_entries_submission(
+        inventory_entries,
+        snapshot=snapshot,
+        voucher_type=v_canon,
+        ledger_entries=ledger_entries,
+    )
+
     # Save any validated inline manual alias approvals BEFORE checking ledger mappings
     aliases_to_save: list[dict[str, str]] = []
     if save_alias_extracted_name and save_alias_target_ledger:
@@ -2201,6 +2460,29 @@ def validate_confirm_submission(
             actor=actor,
             approved_path=approved_path,
         )
+
+    snap_stock_by_low = {
+        str(si.get("stock_item_name") or "").strip().lower(): str(si.get("stock_item_name") or "").strip()
+        for si in ((snapshot or {}).get("stock_items") or [])
+        if si.get("stock_item_name")
+    }
+    comp_name_s = str((snapshot or {}).get("company_name") or "").strip()
+    for sal in (approved_stock_aliases or []):
+        if not isinstance(sal, dict):
+            continue
+        ext_s = str(sal.get("extracted_name") or "").strip()
+        tgt_s = str(sal.get("target_stock_item") or "").strip()
+        if not ext_s or not tgt_s or not comp_name_s:
+            continue
+        canon_tgt = snap_stock_by_low.get(tgt_s.lower())
+        if canon_tgt:
+            save_approved_stock_item_mapping(
+                company_name=comp_name_s,
+                extracted_name=ext_s,
+                target_stock_item=canon_tgt,
+                approved_by=(actor or "reviewer").strip() or "reviewer",
+                approved_path=approved_path,
+            )
 
     approved_mappings = load_approved_mappings(approved_path)
     doc = res.get("corrected_extracted") or res.get("extracted")
@@ -2323,6 +2605,7 @@ def validate_confirm_submission(
         "party_ledger": party_matched["matched_ledger"] or clean_party,
         "debit_total": float(dr_dec),
         "credit_total": float(cr_dec),
+        "inventory_entries": normalized_inv,
         "date_decision": baseline.get("date_decision"),
         "original_date_candidates": baseline.get("date_candidates") or [],
     }
@@ -2373,6 +2656,7 @@ def generate_voucher_xml_preview(
     tally_cfg: Optional[dict[str, Any]] = None,
     date_conflict_requires_decision: bool = False,
     date_decision: Optional[dict[str, Any]] = None,
+    inventory_entries: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Generate a validated TallyPrime Import XML preview using existing UID & XML builder without posting."""
     clean_vtype = _SUPPORTED_VTYPES_BY_LOW.get((voucher_type or "").strip().lower())
@@ -2418,7 +2702,22 @@ def generate_voucher_xml_preview(
     if dr_total <= Decimal("0.00") or abs(dr_total - cr_total) > Decimal("0.01"):
         raise ValueError(f"Debit ({float(dr_total):.2f}) and Credit ({float(cr_total):.2f}) must balance before XML preview.")
 
+    validated_inv = validate_inventory_entries_submission(
+        inventory_entries,
+        snapshot=snapshot,
+        voucher_type=clean_vtype,
+        ledger_entries=ledger_entries,
+        require_synced_masters=False,
+    )
+
     warnings: list[str] = []
+    if validated_inv and snapshot is not None:
+        snap_stock_low = {str(si.get("stock_item_name") or "").strip().lower() for si in (snapshot.get("stock_items") or [])}
+        for vi in validated_inv:
+            if vi["stock_item_name"].lower() not in snap_stock_low:
+                warnings.append(
+                    f"Stock Item '{vi['stock_item_name']}' is not yet created in '{(snapshot or {}).get('company_name') or company_name}'; create it before confirming."
+                )
     date_compat_warn = check_tally_date_compatibility(clean_date, tally_cfg, snapshot)
     if date_compat_warn:
         warnings.append(date_compat_warn)
@@ -2431,17 +2730,22 @@ def generate_voucher_xml_preview(
         ledger_entries=ledger_entries,
         reference=reference,
     )
+    eff_party_ledger = next(
+        (str(e.get("ledger_name") or "").strip() for e in ledger_entries if e.get("is_party_ledger") and str(e.get("ledger_name") or "").strip()),
+        "",
+    ) or party_ledger
     objview = "Accounting Voucher View" if clean_vtype in ("Purchase", "Sales", "Debit Note", "Credit Note") else ""
     xml_text = build_voucher_xml_with_marker(
         company_name=company_name,
         date=clean_date,
         voucher_type=clean_vtype,
-        party_ledger=party_ledger,
+        party_ledger=eff_party_ledger,
         narration=narration,
         ledger_entries=ledger_entries,
         voucher_uid=uid,
         reference=reference,
         objview=objview,
+        inventory_entries=validated_inv or None,
     )
     return {
         "voucher_uid": uid,
@@ -2453,3 +2757,98 @@ def generate_voucher_xml_preview(
         "warnings": warnings,
         "xml": xml_text,
     }
+
+
+def create_tally_stock_item(
+    *,
+    snapshot: Optional[dict[str, Any]],
+    tally_cfg: dict[str, Any],
+    stock_item_name: str,
+    base_units: str = "NOS",
+    parent_group: str = "Primary",
+    approved_by_user: bool = False,
+    actor: str = "reviewer",
+    snapshot_path: Path = DEFAULT_SNAPSHOT_PATH,
+    audit_path: Path = MASTER_AUDIT_FILE,
+    post_fn: Optional[Callable[[str], dict[str, Any]]] = None,
+    sync_fn: Optional[Callable[..., dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Create a Tally Stock Item (and its Unit if missing) after explicit user approval, then re-sync masters."""
+    from xml.sax.saxutils import escape as _xml_escape
+    from tally_client import post_tally_xml
+
+    if not approved_by_user:
+        raise ValueError("Explicit user approval is required before creating a Stock Item in Tally.")
+    clean_name = re.sub(r"\s+", " ", (stock_item_name or "").strip())
+    if not clean_name:
+        raise ValueError("Stock item name cannot be empty.")
+    clean_unit = (base_units or "NOS").strip() or "NOS"
+
+    with _MASTER_CREATE_LOCK:
+        if snapshot_path.exists():
+            disk_snap = load_snapshot(snapshot_path)
+            if disk_snap and disk_snap.get("company_name"):
+                snapshot = disk_snap
+        if not snapshot or not snapshot.get("company_name"):
+            raise ValueError("No synced Tally master snapshot found. Sync Tally masters first.")
+        comp_name = str(snapshot["company_name"]).strip()
+        existing_items = {str(si.get("stock_item_name") or "").strip().lower() for si in (snapshot.get("stock_items") or [])}
+        if clean_name.lower() in existing_items:
+            raise ValueError(f"Duplicate stock item prevented: '{clean_name}' already exists in '{comp_name}'.")
+
+        host = str(tally_cfg.get("host") or "localhost").strip()
+        port = int(tally_cfg.get("port") or 9100)
+        url = f"http://{host}:{port}"
+        sender = post_fn or (lambda xml_p: post_tally_xml(xml_p, url=url))
+
+        existing_units = {str(u.get("unit_name") or "").strip().lower() for u in (snapshot.get("units") or [])}
+        if clean_unit.lower() not in existing_units:
+            unit_xml = f"""<ENVELOPE>
+  <HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>
+  <BODY>
+    <IMPORTDATA>
+      <REQUESTDESC><REPORTNAME>All Masters</REPORTNAME><STATICVARIABLES><SVCURRENTCOMPANY>{_xml_escape(comp_name)}</SVCURRENTCOMPANY></STATICVARIABLES></REQUESTDESC>
+      <REQUESTDATA>
+        <TALLYMESSAGE xmlns:UDF="TallyUDF">
+          <UNIT NAME="{_xml_escape(clean_unit)}" ACTION="Create"><NAME>{_xml_escape(clean_unit)}</NAME><ISSIMPLEUNIT>Yes</ISSIMPLEUNIT></UNIT>
+        </TALLYMESSAGE>
+      </REQUESTDATA>
+    </IMPORTDATA>
+  </BODY>
+</ENVELOPE>"""
+            sender(unit_xml)
+
+        clean_pg = (parent_group or "").strip()
+        pg_xml = _xml_escape(clean_pg) if (clean_pg and clean_pg.lower() != "primary") else "&#4; Primary"
+        pg_line = f"\n            <PARENT>{pg_xml}</PARENT>"
+        item_xml = f"""<ENVELOPE>
+  <HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>
+  <BODY>
+    <IMPORTDATA>
+      <REQUESTDESC><REPORTNAME>All Masters</REPORTNAME><STATICVARIABLES><SVCURRENTCOMPANY>{_xml_escape(comp_name)}</SVCURRENTCOMPANY></STATICVARIABLES></REQUESTDESC>
+      <REQUESTDATA>
+        <TALLYMESSAGE xmlns:UDF="TallyUDF">
+          <STOCKITEM NAME="{_xml_escape(clean_name)}" ACTION="Create">
+            <NAME.LIST><NAME>{_xml_escape(clean_name)}</NAME></NAME.LIST>{pg_line}
+            <BASEUNITS>{_xml_escape(clean_unit)}</BASEUNITS>
+          </STOCKITEM>
+        </TALLYMESSAGE>
+      </REQUESTDATA>
+    </IMPORTDATA>
+  </BODY>
+</ENVELOPE>"""
+        post_res = sender(item_xml)
+        if not post_res.get("ok"):
+            return {"ok": False, "created": False, "error": post_res.get("error") or "Tally stock item creation failed."}
+
+        sync_runner = sync_fn or (lambda: sync_masters(company_name=comp_name, post_fn=sender, snapshot_path=snapshot_path))
+        sync_res = sync_runner()
+        refreshed = (sync_res or {}).get("snapshot") or load_snapshot(snapshot_path) or {}
+        _append_master_audit(
+            operation="stock_item_created",
+            company_name=comp_name,
+            actor=actor,
+            details={"stock_item_name": clean_name, "base_units": clean_unit, "parent_group": clean_pg or "Primary"},
+            audit_path=audit_path,
+        )
+        return {"ok": True, "created": True, "stock_item_name": clean_name, "base_units": clean_unit, "snapshot": refreshed}

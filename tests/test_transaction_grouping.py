@@ -359,6 +359,108 @@ def test_13_ocr_gstin_typo_when_checklist_lacks_party_name_auto_groups():
     assert ev["confidence"] == "high", ev
 
 
+def test_14_stacked_grid_cells_rubber_stamp_and_contextual_no_extraction():
+    """Stacked Label\\nValue checklist cells, rubber-stamp party, and `No` under Invoice Details extract cleanly."""
+    chk_stacked = _page_doc(
+        "Material Inward Check List",
+        [
+            ("Company Name", "Buyer Pvt Ltd"),
+            ("Authorized Signature", "[signature present] [rubber stamp: STAMP VENDOR ENTERPRISES, Chennai]"),
+        ],
+        tables=[
+            {
+                "table_name": "Material Inward Check List",
+                "headers": [],
+                "rows": [
+                    ["Purchase Entry Date\n10-09-25", "Amount\n600.", "Entered By\nClerk"],
+                    ["Payment due date", "Original Commercial Inv rec/Not Rec\n203/Received.", "Order No. & Date\nINS/7061"],
+                    ["Cheque No. & Date", "Deviations", "Amount\n708/-"],
+                ],
+            }
+        ],
+    )
+    sig_chk = extract_linking_signals(chk_stacked)
+    assert sig_chk["invoice_number"] == "203"
+    assert sig_chk["purchase_order_number"] == "INS/7061"
+    assert sig_chk["date"] == "2025-09-10"
+    assert sig_chk["party_name_norm"] == "stamp vendor enterprises"
+    assert 600.0 in sig_chk["candidate_amounts"] and 708.0 in sig_chk["candidate_amounts"]
+
+    inv_no = {
+        "document_type": "INVOICE CUM DELIVERY CHALLAN",
+        "fields": [
+            {"section": "Header", "original_label": "Company Name", "raw_value": "Vanthee Test"},
+            {"section": "Invoice Details", "original_label": "No", "raw_value": "297"},
+            {"section": "Invoice Details", "original_label": "Order No", "raw_value": "INST-064"},
+            {"section": "Invoice Details", "original_label": "Date", "raw_value": "31-Jul-2025"},
+            {"section": "Summary", "original_label": "Total", "raw_value": "4,986.00"},
+            {"section": "Dispatch", "original_label": "Payments", "raw_value": "RECEIVED CHEQUE NO.005052 DT.29-07-2025"},
+        ],
+    }
+    sig_inv = extract_linking_signals(inv_no)
+    assert sig_inv["invoice_number"] == "297"
+    assert "064" in sig_inv["po_core_tokens"]
+    assert "005052" in sig_inv["payment_refs"]
+
+
+def test_15_visual_8_vs_s_with_po_and_bank_auto_groups_and_margin_gate_blocks_recurring_tie():
+    """Visual OCR 8<->S on long invoice IDs with PO+Bank auto-groups; recurring same-vendor unnumbered bills stay suggested."""
+    chk_8s = {
+        "document_type": "MATERIAL INWARD CHECK LIST",
+        "fields": [
+            {"section": "Check List Details", "original_label": "Date", "raw_value": "20.08.25"},
+            {"section": "Check List Details", "original_label": "Order No. & Date", "raw_value": "071"},
+            {"section": "Check List Details", "original_label": "Original Commercial Inv rec/Not Rec", "raw_value": "GRES/02332/2526"},
+            {"section": "Summary", "original_label": "GRAND TOTAL", "raw_value": "9,440.00"},
+            {"section": "Summary", "original_label": "Bank Details", "raw_value": "INDUSIND A/C NO:650014055299"},
+        ],
+    }
+    inv_8 = {
+        "document_type": "Tax Invoice",
+        "fields": [
+            {"section": "Header", "original_label": "Company Name", "raw_value": "RAJU TEST ELECTRICALS"},
+            {"section": "Invoice Details", "original_label": "Invoice No.", "raw_value": "GRE8/02332/2526"},
+            {"section": "Invoice Details", "original_label": "P.O No./Date", "raw_value": "071 / 09.08.2025"},
+            {"section": "Invoice Details", "original_label": "Dated", "raw_value": "18-08-2025"},
+            {"section": "Summary", "original_label": "GRAND TOTAL", "raw_value": "9,440.00"},
+            {"section": "Bank Details", "original_label": "A/C NO", "raw_value": "650014055299"},
+        ],
+    }
+    ev = evaluate_page_pair(extract_linking_signals(chk_8s), extract_linking_signals(inv_8), is_adjacent=True)
+    assert ev["decision"] == "auto_group", ev
+
+    # Recurring ambiguity check: two identical monthly invoices from the same vendor with an unnumbered checklist
+    def _rec_inv(inv_no: str) -> dict:
+        return {
+            "document_type": "Tax Invoice",
+            "fields": [
+                {"section": "Header", "original_label": "Supplier Name", "raw_value": "Recurring Monthly Co"},
+                {"section": "Invoice", "original_label": "Invoice No", "raw_value": inv_no},
+                {"section": "Invoice", "original_label": "Dated", "raw_value": "01-08-2025"},
+                {"section": "Summary", "original_label": "Sub Total", "raw_value": "1,000.00"},
+                {"section": "Summary", "original_label": "Grand Total", "raw_value": "1,180.00"},
+            ],
+        }
+
+    chk_ambig = {
+        "document_type": "Material Inward Check List",
+        "fields": [
+            {"section": "Header", "original_label": "For", "raw_value": "Recurring Monthly Co"},
+            {"section": "Details", "original_label": "Purchase Entry Date", "raw_value": "05-08-2025"},
+            {"section": "Summary", "original_label": "Sub Total", "raw_value": "1,000.00"},
+            {"section": "Summary", "original_label": "Grand Total", "raw_value": "1,180.00"},
+        ],
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        recs, gdir, udir, apath = _make_group_env(
+            Path(tmp),
+            [("chk.jpg", chk_ambig), ("inv1.jpg", _rec_inv("RM/001")), ("inv2.jpg", _rec_inv("RM/002"))],
+        )
+        res = analyze_and_group_vouchers(recs, auto_merge=False, groups_dir=gdir, upload_dir=udir, audit_path=apath)
+        assert len(res["auto_merged"]) == 0, f"Ambiguous recurring bills must NOT auto-merge: {res}"
+        assert len(res["suggested_groups"]) == 1
+
+
 if __name__ == "__main__":
     test_1_invoice_plus_inward_checklist()
     test_2_invoice_plus_delivery_note()

@@ -172,6 +172,7 @@ def sync_masters(
             "state": l.get("LEDSTATENAME") or l.get("STATENAME") or "",
             "tax_type": l.get("TAXTYPE") or "",
             "gst_duty_head": l.get("GSTDUTYHEAD") or "",
+            "affects_stock": (l.get("AFFECTSSTOCK") or "").strip().lower() == "yes",
         }
         for l in ledg_raw
         if (l.get("NAME") or l.get("@NAME"))
@@ -213,6 +214,7 @@ def sync_masters(
         "country": comp_info.get("COUNTRYNAME") or "",
         "state": comp_info.get("STATENAME") or "",
         "starting_from": comp_info.get("STARTINGFROM") or "",
+        "books_from": comp_info.get("BOOKSFROM") or "",
         "synced_at": datetime.now(timezone.utc).isoformat(),
         "counts": {
             "groups": len(groups),

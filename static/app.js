@@ -1693,21 +1693,23 @@ function validateAccUiState() {
   }
 
   const uniqueBlocking = Array.from(new Set(blocking));
-  const warns = acc.validation_warnings || acc.warnings || [];
+  const dateConflictPending = Boolean(accPreparedData.date_conflict_requires_decision && !accPreparedData.governing_date_confirmed);
+  const rawWarns = acc.validation_warnings || acc.warnings || [];
+  const warns = rawWarns.filter((w) => !(dateConflictPending && String(w).toLowerCase().includes("conflicting dates detected")));
   const unres = accPreparedData.unresolved_warnings || [];
   const infoNotes = [];
   if (accPreparedData.is_consolidated) {
     const supps = (accPreparedData.supporting_documents_summary || [])
       .map((s) => `${s.document_type || s.role} (p${s.source_page || "?"})`)
       .join(", ");
-    infoNotes.push(`Consolidated transaction: Primary ${accPreparedData.primary_role}${supps ? ` + Supporting: ${supps}` : ""}.`);
+    infoNotes.push(`Consolidated: ${accPreparedData.primary_role}${supps ? ` + ${supps}` : ""}.`);
   }
 
   const warnHtml = [
     ...uniqueBlocking.map((e) => `<div class="alert alert-error">${escapeHtml(e)}</div>`),
-    ...infoNotes.map((n) => `<div class="alert alert-info">${escapeHtml(n)}</div>`),
-    ...unres.map((u) => `<div class="alert alert-info">Mapping notice: ${escapeHtml(u)}</div>`),
+    ...unres.map((u) => `<div class="alert alert-info">${escapeHtml(u)}</div>`),
     ...warns.map((w) => `<div class="alert alert-info">${escapeHtml(w)}</div>`),
+    ...infoNotes.map((n) => `<div class="hint" style="padding:2px 4px;">${escapeHtml(n)}</div>`),
   ];
   $("accWarnings").innerHTML = warnHtml.join("");
   $("btnAccConfirm").disabled = uniqueBlocking.length > 0;
@@ -1732,6 +1734,10 @@ function _isBoilerplateNarration(text) {
     "e.&o.e",
     "e&oe",
     "see overleaf",
+    "to be continued",
+    "received on ",
+    "material received",
+    "checked by ",
   ].some((m) => low.includes(m));
 }
 
@@ -1784,6 +1790,7 @@ async function prepareSelectedAccounting() {
       voucher_type_override: $("accVoucherType").dataset.userSet ? $("accVoucherType").value : null,
       party_ledger_override: $("accParty").dataset.userSet ? $("accParty").value : null,
       counter_ledger_override: counterEl && counterEl.dataset.userSet ? counterEl.value : null,
+      item_ledger_overrides: (accPreparedData && accPreparedData._pendingItemOverrides) || null,
       narration_override: $("accNarration") && $("accNarration").dataset.userSet ? $("accNarration").value.trim() : null,
     }),
   });
@@ -1830,14 +1837,12 @@ async function prepareSelectedAccounting() {
 
   if ($("accCapabilitiesBar")) {
     const gstInfo = accPreparedData.gst_validation || {};
-    const invTxt = caps.has_inventory ? `Inventory Synced (${caps.stock_items_count || 0} items, ${caps.units_count || 0} units)` : "Accounting-Only (0 stock items in Tally)";
+    const invTxt = caps.has_inventory ? `Inventory (${caps.stock_items_count || 0} items, ${caps.units_count || 0} units)` : "Accounting-Only";
     const gstTxt = gstInfo.supply_type && gstInfo.supply_type !== "undetermined"
       ? `GST: ${gstInfo.supply_type} (${gstInfo.company_state_code} -> ${gstInfo.party_state_code})`
-      : `GST: ${caps.gst_enabled ? "Enabled (place of supply undetermined)" : "Not configured / N/A"}`;
-    const vtypeCountTxt = caps.total_voucher_types_count
-      ? `${availVtypes.length} (of ${caps.total_voucher_types_count} synced from Tally)`
-      : `${availVtypes.length}`;
-    $("accCapabilitiesBar").innerHTML = `<div class="hint"><strong>Tally Capabilities:</strong> ${escapeHtml(invTxt)} • ${escapeHtml(gstTxt)} • Active Voucher Types: ${escapeHtml(vtypeCountTxt)}</div>`;
+      : `GST: ${caps.gst_enabled ? "Enabled" : "N/A"}`;
+    const vtypeCountTxt = `${availVtypes.length} active voucher types`;
+    $("accCapabilitiesBar").innerHTML = `${escapeHtml(invTxt)} &bull; ${escapeHtml(gstTxt)} &bull; ${escapeHtml(vtypeCountTxt)}`;
   }
 
   $("accDate").value = accPreparedData.proposed_date || "";
@@ -1885,12 +1890,12 @@ async function prepareSelectedAccounting() {
   if ($("accCompanyContext")) {
     const acc = accPreparedData.accounting || {};
     const sellerTxt = acc.seller_name ? `${acc.seller_name}${acc.seller_gstin ? ` (${acc.seller_gstin})` : ""}` : "-";
-    const buyerTxt = acc.buyer_name ? `${acc.buyer_name}${acc.buyer_gstin ? ` (${acc.buyer_gstin})` : ""}` : "-";
+    const buyerTxt = acc.buyer_name ? `${acc.buyer_name}${acc.buyer_gstin ? ` (${acc.buyer_gstin})` : ""}` : "";
     $("accCompanyContext").innerHTML =
-      `<div><strong>Batch:</strong> ${escapeHtml(accPreparedData.batch_id)} • <strong>Tally Company:</strong> ${escapeHtml(accPreparedData.tally_company || "Not synced")}` +
-      (accPreparedData.tally_company_gstin ? ` (<code>${escapeHtml(accPreparedData.tally_company_gstin)}</code>)` : " (Client GSTIN not configured)") +
-      `</div><div style="margin-top:4px;"><strong>OCR Seller:</strong> ${escapeHtml(sellerTxt)}</div>` +
-      `<div><strong>OCR Buyer:</strong> ${escapeHtml(buyerTxt)}</div>`;
+      `<span><strong>Batch:</strong> ${escapeHtml(accPreparedData.batch_id)}</span>` +
+      `<span><strong>Tally:</strong> ${escapeHtml(accPreparedData.tally_company || "Not synced")}${accPreparedData.tally_company_gstin ? ` (<code>${escapeHtml(accPreparedData.tally_company_gstin)}</code>)` : ""}</span>` +
+      `<span><strong>Seller:</strong> ${escapeHtml(sellerTxt)}</span>` +
+      (buyerTxt ? `<span><strong>Buyer:</strong> ${escapeHtml(buyerTxt)}</span>` : "");
   }
 
   renderAccDateDecision();
@@ -1945,18 +1950,31 @@ function renderAccDateDecision() {
   }
 
   const selectedDate = (decision && decision.confirmed_date) || proposedIso;
-  body.innerHTML = candidates
-    .map((dc, idx) => {
-      const checked = dc.date === selectedDate && (idx === 0 || (decision && decision.selected_role === dc.semantic_role) || !candidates.slice(0, idx).some((p) => p.date === selectedDate))
-        ? "checked"
-        : "";
-      const roleTxt = roleLabelMap[dc.semantic_role] || dc.semantic_role || "Date";
+  // Group identical extracted dates cleanly onto one radio row so duplicates don't clutter the picker
+  const groupedByDate = [];
+  const groupIdx = {};
+  candidates.forEach((dc) => {
+    const dKey = dc.date || "-";
+    const roleTxt = roleLabelMap[dc.semantic_role] || dc.semantic_role || "Date";
+    const srcTxt = dc.source_document || (dc.source_role === "primary" ? "Primary Invoice" : "Supporting Document");
+    if (groupIdx[dKey] === undefined) {
+      groupIdx[dKey] = groupedByDate.length;
+      groupedByDate.push({ date: dKey, primaryRole: dc.semantic_role || "", roles: [roleTxt], sources: [srcTxt] });
+    } else {
+      const grp = groupedByDate[groupIdx[dKey]];
+      if (!grp.roles.includes(roleTxt)) grp.roles.push(roleTxt);
+      if (!grp.sources.includes(srcTxt)) grp.sources.push(srcTxt);
+    }
+  });
+
+  body.innerHTML = groupedByDate
+    .map((grp, idx) => {
+      const checked = grp.date === selectedDate || (idx === 0 && !groupedByDate.some((g) => g.date === selectedDate)) ? "checked" : "";
       return `<tr>
-        <td><input type="radio" name="accDateChoice" value="${escapeHtml(dc.date)}" data-role="${escapeHtml(dc.semantic_role || "")}" ${checked} /></td>
-        <td><strong>${escapeHtml(roleTxt)}</strong></td>
-        <td><code>${escapeHtml(dc.date || "-")}</code></td>
-        <td>${escapeHtml(dc.source_document || (dc.source_role === "primary" ? "Primary Invoice" : "Supporting Document"))}</td>
-        <td>${escapeHtml(dc.label || "-")} <span class="hint">(${escapeHtml(dc.section || "-")})</span></td>
+        <td><input type="radio" name="accDateChoice" value="${escapeHtml(grp.date)}" data-role="${escapeHtml(grp.primaryRole)}" ${checked} /></td>
+        <td><code>${escapeHtml(grp.date)}</code></td>
+        <td><strong>${escapeHtml(grp.roles.join(", "))}</strong></td>
+        <td class="hint" style="margin:0;">${escapeHtml(grp.sources.join(" • "))}</td>
       </tr>`;
     })
     .join("");
@@ -2100,6 +2118,10 @@ function renderAccStockItems() {
   if (badge) {
     badge.textContent = caps.has_inventory ? `Inventory (${caps.stock_items_count || 0} items)` : "Accounting-Only (0 Stock Items)";
   }
+  const counterOpts = accPreparedData.compatible_counter_ledgers || [];
+  const stockOpts = accPreparedData.available_stock_items || [];
+  const savedItemOv = (accPreparedData.saved_overrides && accPreparedData.saved_overrides.item_ledgers) || {};
+  const savedStockOv = accPreparedData._stockItemOverrides || {};
   body.innerHTML = rows
     .map((r) => {
       const sm = r.stock_item_mapping || {};
@@ -2107,15 +2129,126 @@ function renderAccStockItems() {
       const st = sm.match_status || "UNMATCHED";
       const qTxt = `${r.quantity ?? "-"} ${um.matched_unit || r.unit || ""}`.trim();
       const amtTxt = `${r.rate ?? "-"} / ${r.amount !== undefined && r.amount !== null ? Number(r.amount).toFixed(2) : "-"}`;
+      const expType = r.expenditure_type || "OPEX";
+      const expCls = expType === "CAPEX" ? "badge-warn" : "badge-info";
+      const isService = r.item_nature === "SERVICE";
+      const curItemLedg = savedItemOv[String(r.line_no)] || r.assigned_ledger || "";
+      const curStockItem = isService ? "" : (savedStockOv[String(r.line_no)] ?? (sm.matched_stock_item || ""));
+      const ledgSelectHtml = counterOpts.length
+        ? `<select class="acc-item-ledger-sel" data-lineno="${r.line_no}" style="width:100%;max-width:165px;font-size:12px;margin-top:4px;">
+            <option value="">-- Select Ledger --</option>
+            ${counterOpts.map((l) => `<option value="${escapeHtml(l)}" ${l === curItemLedg ? "selected" : ""}>${escapeHtml(l)}</option>`).join("")}
+          </select>`
+        : `<span class="muted">${escapeHtml(curItemLedg || "-")}</span>`;
+      const stockSelectHtml = isService
+        ? `<span class="muted" style="font-size:12px;">Service &mdash; Account Ledger Only</span>`
+        : `<select class="acc-stock-item-sel" data-lineno="${r.line_no}" style="min-width:120px;width:100%;max-width:185px;font-size:12px;flex:1;">
+          <option value="">-- Accounting Only --</option>
+          ${stockOpts.map((s) => `<option value="${escapeHtml(s)}" ${s === curStockItem ? "selected" : ""}>${escapeHtml(s)}</option>`).join("")}
+        </select>`;
+      const createBtnHtml = !isService && !curStockItem && r.description
+        ? `<button type="button" class="btn btn-secondary btn-sm acc-create-stock-btn" data-lineno="${r.line_no}" data-name="${escapeHtml(String(r.description).split(/\r?\n/)[0].trim())}" data-unit="${escapeHtml(um.matched_unit || r.unit || "NOS")}" style="font-size:11.5px;white-space:nowrap;">+ Create Stock Item</button>`
+        : "";
+      const effStockStatus = isService ? "SERVICE" : (curStockItem ? "MATCHED" : st);
+      const natureTag = isService ? ' <span class="badge badge-info">SERVICE</span>' : "";
       return `<tr>
         <td>${escapeHtml(r.description || "-")}</td>
         <td>${escapeHtml(qTxt)}</td>
         <td>${escapeHtml(amtTxt)}</td>
-        <td>${escapeHtml(sm.matched_stock_item || "-")}</td>
-        <td><span class="badge ${badgeForStatus(st)}">${escapeHtml(st)}</span></td>
+        <td><div><span class="badge ${expCls}">${escapeHtml(expType)}</span>${natureTag}</div>${ledgSelectHtml}</td>
+        <td><div class="acc-stock-cell">${stockSelectHtml}${createBtnHtml}</div></td>
+        <td><span class="badge ${badgeForStatus(isService ? "MATCHED" : effStockStatus)}">${escapeHtml(effStockStatus)}</span></td>
       </tr>`;
     })
     .join("");
+  body.querySelectorAll(".acc-item-ledger-sel").forEach((sel) => {
+    sel.onchange = () => {
+      const nextOv = { ...((accPreparedData.saved_overrides && accPreparedData.saved_overrides.item_ledgers) || {}) };
+      body.querySelectorAll(".acc-item-ledger-sel").forEach((el) => {
+        if (el.value) nextOv[el.dataset.lineno] = el.value;
+      });
+      accPreparedData._pendingItemOverrides = nextOv;
+      prepareSelectedAccounting();
+    };
+  });
+  body.querySelectorAll(".acc-stock-item-sel").forEach((sel) => {
+    sel.onchange = () => {
+      accPreparedData._stockItemOverrides = accPreparedData._stockItemOverrides || {};
+      accPreparedData._stockItemOverrides[sel.dataset.lineno] = sel.value;
+      renderAccStockItems();
+    };
+  });
+  body.querySelectorAll(".acc-create-stock-btn").forEach((btn) => {
+    btn.onclick = async () => {
+      const rawName = (btn.dataset.name || "").split(/\r?\n/)[0].trim();
+      const unitName = (btn.dataset.unit || "NOS").trim() || "NOS";
+      btn.disabled = true;
+      btn.textContent = "Creating...";
+      try {
+        const res = await fetch("/api/tally/create-stock-item", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            stock_item_name: rawName,
+            base_units: unitName,
+            approved_by_user: true,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        accPreparedData._stockItemOverrides = accPreparedData._stockItemOverrides || {};
+        accPreparedData._stockItemOverrides[btn.dataset.lineno] = data.stock_item_name || rawName;
+        await prepareSelectedAccounting();
+      } catch (err) {
+        showGlobalAlert(`Stock Item creation failed: ${err.message || err}`);
+        btn.disabled = false;
+        btn.textContent = "+ Create Stock Item";
+      }
+    };
+  });
+}
+
+function _collectAccInventoryEntries() {
+  if (!accPreparedData) return [];
+  const rows = accPreparedData.stock_item_rows || [];
+  const savedItemOv = (accPreparedData.saved_overrides && accPreparedData.saved_overrides.item_ledgers) || {};
+  const savedStockOv = accPreparedData._stockItemOverrides || {};
+  const out = [];
+  rows.forEach((r) => {
+    const sm = r.stock_item_mapping || {};
+    const um = r.unit_mapping || {};
+    const sname = r.item_nature === "SERVICE" ? "" : (savedStockOv[String(r.line_no)] ?? (sm.matched_stock_item || ""));
+    if (!sname) return;
+    const lname = savedItemOv[String(r.line_no)] || r.assigned_ledger || "";
+    const qtyNum = parseFloat(String(r.quantity || "1").replace(/,/g, "")) || 1;
+    const amtNum = parseFloat(String(r.amount || "0").replace(/,/g, "")) || 0;
+    const rateNum = parseFloat(String(r.rate || "0").replace(/,/g, "")) || (qtyNum ? amtNum / qtyNum : amtNum);
+    out.push({
+      stock_item_name: sname,
+      ledger_name: lname,
+      quantity: qtyNum,
+      unit: um.matched_unit || r.unit || "NOS",
+      rate: rateNum,
+      amount: amtNum,
+    });
+  });
+  return out;
+}
+
+function _collectApprovedStockAliases() {
+  if (!accPreparedData) return [];
+  const rows = accPreparedData.stock_item_rows || [];
+  const savedStockOv = accPreparedData._stockItemOverrides || {};
+  const aliases = [];
+  rows.forEach((r) => {
+    if (r.item_nature === "SERVICE") return;
+    const chosen = (savedStockOv[String(r.line_no)] || "").trim();
+    const extDesc = String(r.description || "").trim();
+    if (chosen && extDesc) {
+      aliases.push({ extracted_name: extDesc, target_stock_item: chosen });
+    }
+  });
+  return aliases;
 }
 
 function renderAccLedgerTable() {
@@ -2134,7 +2267,12 @@ function renderAccLedgerTable() {
               ? r.compatible_ledgers
               : ((accPreparedData.compatible_ledgers_by_role || {})[rowRole] || []);
             const isManualApproved = m.match_method === "approved_mapping" && st === "MATCHED";
-            const reasonHtml = m.reason ? `<div class="hint">${escapeHtml(m.reason)}</div>` : "";
+            let reasonHtml = "";
+            if (st !== "MATCHED") {
+              reasonHtml = m.reason ? `<div class="hint">${escapeHtml(m.reason)}</div>` : "";
+            } else if (m.match_method === "standard_control_ledger" && m.extracted_name && m.extracted_name !== r.ledger) {
+              reasonHtml = `<div class="hint" title="${escapeHtml(m.reason || "")}">OCR party: ${escapeHtml(m.extracted_name)} (shown in Narration)</div>`;
+            }
             const emptyRoleHtml = !roleLedgers.length
               ? `<div class="hint" style="color:var(--danger, #b91c1c);">No compatible Tally ledgers found for role '${escapeHtml(rowRole)}'.</div>`
               : "";
@@ -2253,10 +2391,12 @@ async function confirmAccountingReady() {
       file_id: accPreparedData.file_id,
       voucher_type: $("accVoucherType").value,
       voucher_date: $("accDate").value.trim(),
-      party_ledger: $("accParty").value.trim(),
+      party_ledger: ((accPreparedData.ledger_rows || []).find((r) => r.is_party_ledger && r.ledger) || {}).ledger || $("accParty").value.trim(),
       reference: $("accRef").value.trim(),
       narration: $("accNarration").value.trim(),
       ledger_entries: entries,
+      inventory_entries: _collectAccInventoryEntries(),
+      approved_stock_aliases: _collectApprovedStockAliases(),
     }),
   });
   if (!res.ok) {
@@ -2568,10 +2708,11 @@ function setupEvents() {
           file_id: accPreparedData.file_id,
           voucher_type: $("accVoucherType").value,
           voucher_date: $("accDate").value.trim(),
-          party_ledger: $("accParty").value.trim(),
+          party_ledger: ((accPreparedData.ledger_rows || []).find((r) => r.is_party_ledger && r.ledger) || {}).ledger || $("accParty").value.trim(),
           reference: $("accRef").value.trim(),
           narration: $("accNarration").value.trim(),
           ledger_entries: entries,
+          inventory_entries: _collectAccInventoryEntries(),
         }),
       });
       const d = await res.json().catch(() => ({}));

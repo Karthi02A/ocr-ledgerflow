@@ -75,6 +75,7 @@ from engine.accounting import interpret_and_validate_accounting
 from engine.accounting_prep import (
     check_tally_date_compatibility,
     create_tally_ledger,
+    create_tally_stock_item,
     evaluate_transaction_review_status,
     generate_voucher_xml_preview,
     prepare_accounting_proposal,
@@ -1049,6 +1050,7 @@ class AccountingPreparePayload(BaseModel):
     voucher_type_override: Optional[str] = None
     party_ledger_override: Optional[str] = None
     counter_ledger_override: Optional[str] = None
+    item_ledger_overrides: Optional[dict[str, str]] = None
     narration_override: Optional[str] = None
     confirmed_governing_date: Optional[str] = None
     date_decision_role: Optional[str] = None
@@ -1069,6 +1071,8 @@ class AccountingConfirmPayload(BaseModel):
     save_alias_target_ledger: Optional[str] = None
     save_alias_role: str = "party"
     approved_aliases: list[dict[str, Any]] = Field(default_factory=list)
+    approved_stock_aliases: list[dict[str, Any]] = Field(default_factory=list)
+    inventory_entries: list[dict[str, Any]] = Field(default_factory=list)
     actor: str = "reviewer"
 
 
@@ -1086,6 +1090,14 @@ class TallyImportPayload(BaseModel):
 
 class TallySyncPayload(BaseModel):
     company_name: Optional[str] = None
+
+
+class CreateStockItemPayload(BaseModel):
+    stock_item_name: str
+    base_units: str = "NOS"
+    parent_group: str = "Primary"
+    approved_by_user: bool = False
+    actor: str = "reviewer"
 
 
 class CreateLedgerPayload(BaseModel):
@@ -1472,6 +1484,19 @@ async def api_accounting_prepare(payload: AccountingPreparePayload):
             elif draft.get(field_name) != clean_val:
                 draft[field_name] = clean_val
                 draft_changed = True
+    if payload.item_ledger_overrides is not None:
+        clean_item_ov = {
+            str(k).strip(): str(v).strip()
+            for k, v in payload.item_ledger_overrides.items()
+            if str(k).strip() and str(v or "").strip()
+        }
+        if not clean_item_ov:
+            if "item_ledger_overrides" in draft:
+                draft.pop("item_ledger_overrides", None)
+                draft_changed = True
+        elif draft.get("item_ledger_overrides") != clean_item_ov:
+            draft["item_ledger_overrides"] = clean_item_ov
+            draft_changed = True
     if payload.confirmed_governing_date is not None:
         clean_gd = str(payload.confirmed_governing_date).strip().replace("-", "")
         if not clean_gd:
@@ -1498,6 +1523,7 @@ async def api_accounting_prepare(payload: AccountingPreparePayload):
     eff_vtype = draft.get("voucher_type_override")
     eff_party = draft.get("party_ledger_override")
     eff_counter = draft.get("counter_ledger_override")
+    eff_item_ledgers = draft.get("item_ledger_overrides") if isinstance(draft.get("item_ledger_overrides"), dict) else None
     eff_narration = draft.get("narration_override")
     eff_date_decision = draft.get("date_decision") if isinstance(draft.get("date_decision"), dict) else None
 
@@ -1511,6 +1537,7 @@ async def api_accounting_prepare(payload: AccountingPreparePayload):
         voucher_type_override=eff_vtype,
         party_ledger_override=eff_party,
         counter_ledger_override=eff_counter,
+        item_ledger_overrides=eff_item_ledgers,
         narration_override=eff_narration,
         date_decision=eff_date_decision,
     )
@@ -1518,6 +1545,7 @@ async def api_accounting_prepare(payload: AccountingPreparePayload):
         "voucher_type": eff_vtype or "",
         "party_ledger": eff_party or "",
         "counter_ledger": eff_counter or "",
+        "item_ledgers": eff_item_ledgers or {},
         "narration": eff_narration or "",
     }
     proposal["require_review_before_accounting"] = require_review
@@ -1581,6 +1609,7 @@ async def api_accounting_xml_preview(payload: AccountingConfirmPayload):
             tally_cfg=tally_cfg,
             date_conflict_requires_decision=date_conflict,
             date_decision=date_decision,
+            inventory_entries=payload.inventory_entries or None,
         )
         return preview
     except ValueError as exc:
@@ -1623,6 +1652,8 @@ async def api_accounting_confirm(payload: AccountingConfirmPayload):
             save_alias_target_ledger=payload.save_alias_target_ledger,
             save_alias_role=payload.save_alias_role,
             approved_aliases=payload.approved_aliases,
+            approved_stock_aliases=payload.approved_stock_aliases,
+            inventory_entries=payload.inventory_entries or None,
             actor=payload.actor,
             date_decision=eff_date_decision,
         )
@@ -1644,6 +1675,7 @@ async def api_accounting_confirm(payload: AccountingConfirmPayload):
             tally_cfg=tally_cfg,
             date_conflict_requires_decision=bool(validated.get("date_decision")),
             date_decision=validated.get("date_decision"),
+            inventory_entries=validated.get("inventory_entries") or None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1662,6 +1694,7 @@ async def api_accounting_confirm(payload: AccountingConfirmPayload):
         "reference": payload.reference,
         "narration": payload.narration,
         "ledger_entries": payload.ledger_entries,
+        "inventory_entries": validated.get("inventory_entries") or [],
         "total_amount": validated["debit_total"],
         "date_decision": validated.get("date_decision"),
         "original_date_candidates": validated.get("original_date_candidates") or [],
@@ -1816,6 +1849,7 @@ async def api_tally_import(payload: TallyImportPayload):
                     narration=rec.get("narration") or "",
                     date_conflict_requires_decision=bool(rec.get("date_decision")),
                     date_decision=rec.get("date_decision"),
+                    inventory_entries=rec.get("inventory_entries") or None,
                 )
                 cur_sha = hashlib.sha256(cur_preview["xml"].encode("utf-8")).hexdigest()
                 if cur_sha != rec["approved_xml_sha256"]:
@@ -1857,6 +1891,7 @@ async def api_tally_import(payload: TallyImportPayload):
             ledger_entries=rec["ledger_entries"],
             reference=rec.get("reference") or "",
             objview="Accounting Voucher View" if rec["voucher_type"] in ("Purchase", "Sales", "Debit Note", "Credit Note") else "",
+            inventory_entries=rec.get("inventory_entries") or None,
             execute=True,
             store_path=TALLY_IDEMPOTENCY_STORE,
             post_fn=post_fn,
@@ -1883,6 +1918,7 @@ async def api_tally_import(payload: TallyImportPayload):
                     ledger_entries=rec["ledger_entries"],
                     reference=rec.get("reference") or "",
                     objview="Accounting Voucher View" if rec["voucher_type"] in ("Purchase", "Sales", "Debit Note", "Credit Note") else "",
+                    inventory_entries=rec.get("inventory_entries") or None,
                     execute=True,
                     store_path=TALLY_IDEMPOTENCY_STORE,
                     post_fn=post_fn,
@@ -1938,7 +1974,12 @@ async def api_tally_verify(payload: TallyImportPayload):
         if not pf.exists():
             continue
         rec = _load_json_file(pf, {})
-        db = query_daybook_vouchers(rec["company_name"], rec["voucher_date"], post_fn=lambda xml_p: post_tally_xml(xml_p, url=t_url))
+        db = query_daybook_vouchers(
+            rec["company_name"],
+            rec["voucher_date"],
+            post_fn=lambda xml_p: post_tally_xml(xml_p, url=t_url),
+            voucher_type=rec.get("voucher_type"),
+        )
         is_found = False
         matched_vch_no = ""
         if db["ok"]:
@@ -2072,6 +2113,41 @@ async def api_tally_create_ledger(payload: CreateLedgerPayload):
         "parent_group": res["parent_group"],
         "gstin": res["gstin"],
         "state": res["state"],
+        "snapshot_summary": {
+            "company_name": refreshed.get("company_name") or "",
+            "synced_at": refreshed.get("synced_at") or "",
+            "counts": refreshed.get("counts") or {},
+        },
+    }
+
+
+@app.post("/api/tally/create-stock-item")
+async def api_tally_create_stock_item(payload: CreateStockItemPayload):
+    snap = load_tally_snapshot(TALLY_SNAPSHOT_PATH)
+    tally_cfg = _get_tally_settings()
+    t_url = _tally_url_from_settings(tally_cfg)
+    try:
+        res = create_tally_stock_item(
+            snapshot=snap,
+            tally_cfg=tally_cfg,
+            stock_item_name=payload.stock_item_name,
+            base_units=payload.base_units,
+            parent_group=payload.parent_group,
+            approved_by_user=payload.approved_by_user,
+            actor=payload.actor,
+            snapshot_path=TALLY_SNAPSHOT_PATH,
+            post_fn=lambda xml_p: post_tally_xml(xml_p, url=t_url),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not res.get("ok"):
+        raise HTTPException(status_code=502, detail=res.get("error") or "Tally stock item creation failed.")
+    refreshed = res.get("snapshot") or {}
+    return {
+        "ok": True,
+        "created": True,
+        "stock_item_name": res["stock_item_name"],
+        "base_units": res["base_units"],
         "snapshot_summary": {
             "company_name": refreshed.get("company_name") or "",
             "synced_at": refreshed.get("synced_at") or "",

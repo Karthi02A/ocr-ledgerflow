@@ -47,10 +47,29 @@ _GRID_LABEL_HINTS = (
     "date",
     "verified by",
     "entered by",
+    "prepared by",
+    "approved by",
     "cheque no",
+    "bank details",
     "material received",
     "deviations",
+    "payment due",
+    "excise inv",
+    "signature",
 )
+
+
+def _split_stacked_cell_kv(cell_text: str) -> Optional[tuple[str, str]]:
+    """Split cells containing vertically stacked `Label\\nValue` pairs (common on scanned checklists)."""
+    if "\n" not in cell_text:
+        return None
+    lines = [ln.strip() for ln in cell_text.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return None
+    first_l = lines[0].lower()
+    if any(h in first_l for h in _GRID_LABEL_HINTS):
+        return lines[0], " ".join(lines[1:])
+    return None
 
 
 def _iter_fields(page_doc: dict[str, Any]) -> list[dict[str, Any]]:
@@ -74,15 +93,37 @@ def _iter_grid_table_kv(page_doc: dict[str, Any]) -> list[tuple[str, str]]:
         for r in tbl.get("rows") or []:
             if isinstance(r, list):
                 rows.append(r)
+
+        # Pass 1: Extract stacked `Label\nValue` inside individual grid cells first
+        stacked_indices: set[int] = set()
+        for r_idx, row in enumerate(rows):
+            row_has_stacked = False
+            for cell in row:
+                kv = _split_stacked_cell_kv(str(cell or "").strip())
+                if kv:
+                    row_has_stacked = True
+                    v_clean = kv[1].strip()
+                    if v_clean and v_clean != "-":
+                        pairs.append((kv[0], v_clean))
+            if row_has_stacked:
+                stacked_indices.add(r_idx)
+
+        # Pass 2: Pair adjacent horizontal label/value rows (avoiding stacked rows & sibling-label cells)
         i = 0
         while i + 1 < len(rows):
+            if i in stacked_indices or (i + 1) in stacked_indices:
+                i += 1
+                continue
             r_lbl = [str(c or "").strip() for c in rows[i]]
             r_val = [str(c or "").strip() for c in rows[i + 1]]
             lbl_hits = sum(1 for c in r_lbl if any(h in c.lower() for h in _GRID_LABEL_HINTS))
             if lbl_hits >= 2 and len(r_lbl) == len(r_val):
                 for l_txt, v_txt in zip(r_lbl, r_val):
-                    if l_txt and v_txt and v_txt != "-":
-                        pairs.append((l_txt, v_txt))
+                    if not l_txt or not v_txt or v_txt == "-":
+                        continue
+                    if any(v_txt.lower().startswith(h) for h in _GRID_LABEL_HINTS):
+                        continue
+                    pairs.append((l_txt, v_txt))
                 i += 2
                 continue
             i += 1
@@ -117,7 +158,18 @@ def _extract_table_totals(page_doc: dict[str, Any]) -> list[float]:
 
 
 def _raw_text(page_doc: dict[str, Any]) -> str:
-    return str((page_doc.get("raw_ocr") or {}).get("raw_text") or "")
+    return str(
+        (page_doc.get("raw_ocr") or {}).get("raw_text")
+        or page_doc.get("raw_ocr_text")
+        or page_doc.get("raw_text")
+        or ""
+    )
+
+
+def _doc_type_text(page_doc: dict[str, Any]) -> str:
+    dc = page_doc.get("document_classification")
+    dc_type = dc.get("document_type") if isinstance(dc, dict) else ""
+    return str(page_doc.get("document_type") or dc_type or "").strip()
 
 
 def _norm_party(name: str) -> str:
@@ -145,19 +197,62 @@ _OCR_CONFUSABLE_TRANS = str.maketrans({
     "Z": "2",
 })
 
+_OCR_VISUAL_SETS: tuple[frozenset[str], ...] = (
+    frozenset({"I", "1", "L", "7"}),
+    frozenset({"O", "0", "Q", "D"}),
+    frozenset({"S", "5", "8"}),
+    frozenset({"B", "8", "3"}),
+    frozenset({"Z", "2"}),
+    frozenset({"G", "6"}),
+)
+
+_OCR_SKELETON_TRANS = str.maketrans({
+    "I": "1",
+    "L": "1",
+    "7": "1",
+    "O": "0",
+    "Q": "0",
+    "D": "0",
+    "S": "8",
+    "5": "8",
+    "B": "8",
+    "Z": "2",
+    "G": "6",
+})
+
 
 def _ocr_canonical_id(val: str) -> str:
     """Normalize visually confusable OCR characters (e.g. I/1/L, O/0) for secondary comparison."""
     return _norm_id_token(val).translate(_OCR_CONFUSABLE_TRANS)
 
 
+def _ocr_skeleton_id(val: str) -> str:
+    """Normalize wider OCR lookalike classes (e.g. 8/S/B/5, 7/1/I/L) for bucket lookup."""
+    return _norm_id_token(val).translate(_OCR_SKELETON_TRANS)
+
+
+def _chars_ocr_confusable(ca: str, cb: str) -> bool:
+    if ca == cb:
+        return True
+    return any(ca in grp and cb in grp for grp in _OCR_VISUAL_SETS)
+
+
 def _is_ocr_confusable_inv_match(inv_a: str, inv_b: str) -> bool:
-    """Return True only when two differing IDs are identical under visual OCR-confusion mapping and within edit distance 2."""
+    """
+    Return True when two differing IDs represent the same document identifier under visual OCR confusion:
+    - Exact match under `_ocr_canonical_id` within edit distance <= 2, OR
+    - Equal-length visual substitution (e.g. 8 <-> S in `GRE8/02332/2526` vs `GRES/02332/2526`, or 7 <-> 1)
+      with length >= 5 and at most 2 confusable character substitutions (never matching distinct 3-digit numbers).
+    """
     if not inv_a or not inv_b or inv_a == inv_b:
         return False
-    if _ocr_canonical_id(inv_a) != _ocr_canonical_id(inv_b):
-        return False
-    return _edit_distance_le(inv_a, inv_b, max_dist=2) <= 2
+    if _ocr_canonical_id(inv_a) == _ocr_canonical_id(inv_b) and _edit_distance_le(inv_a, inv_b, max_dist=2) <= 2:
+        return True
+    if len(inv_a) >= 5 and len(inv_a) == len(inv_b):
+        diffs = [(ca, cb) for ca, cb in zip(inv_a, inv_b) if ca != cb]
+        if 1 <= len(diffs) <= 2 and all(_chars_ocr_confusable(ca, cb) for ca, cb in diffs):
+            return True
+    return False
 
 
 def _edit_distance_le(a: str, b: str, max_dist: int = 2) -> int:
@@ -191,12 +286,19 @@ def _parties_overlap(na: str, nb: str) -> bool:
 
 def classify_page_role(page_doc: dict[str, Any]) -> str:
     """Classify a single extracted page into a canonical document role."""
-    dt = str(page_doc.get("document_type") or "").strip().lower()
+    dt = _doc_type_text(page_doc).lower()
+    dc = page_doc.get("document_classification")
+    cls_role = str(dc.get("page_role") or "").strip().upper() if isinstance(dc, dict) else ""
     raw = _raw_text(page_doc).lower()
     fields = _iter_fields(page_doc)
     labels_joined = " ".join(str(f.get("original_label") or "").lower() for f in fields)
+    type_vals_joined = " ".join(
+        str(f.get("raw_value") or f.get("normalized_value") or "").lower()
+        for f in fields
+        if any(k in str(f.get("generated_key") or f.get("original_label") or "").lower() for k in ("type", "title", "document"))
+    )
     table_names = " ".join(str((t or {}).get("table_name") or (t or {}).get("title") or "").lower() for t in (page_doc.get("tables") or []))
-    combined = f"{dt} {labels_joined} {table_names} {raw}"
+    combined = f"{dt} {labels_joined} {type_vals_joined} {table_names} {raw}"
 
     # Check explicit continuation page cues (e.g. Page 2 of 2 without its own invoice header)
     m = _PAGE_SEQ_RE.search(raw) or _PAGE_SEQ_RE.search(dt)
@@ -207,11 +309,12 @@ def classify_page_role(page_doc: dict[str, Any]) -> str:
     if "continuation" in dt or "contd" in dt or "continued from page" in raw:
         return ROLE_CONTINUATION_PAGE
 
-    if "material inward" in combined or "inward check" in combined or "purchase entry date" in labels_joined:
+    if "material inward" in combined or "inward check" in combined or "purchase entry date" in labels_joined or cls_role == ROLE_INWARD_CHECKLIST:
         return ROLE_INWARD_CHECKLIST
     if (
         ("delivery note" in dt or "delivery challan" in dt or "delivery challan" in raw or "delivery note" in raw)
         and "invoice" not in dt
+        and "tax invoice" not in type_vals_joined
     ):
         return ROLE_DELIVERY_NOTE
     if "purchase order" in dt or ("purchase order" in raw and "tax invoice" not in dt and "invoice" not in dt):
@@ -220,11 +323,57 @@ def classify_page_role(page_doc: dict[str, Any]) -> str:
         return ROLE_PAYMENT_VOUCHER
     if "receipt voucher" in dt or ("receipt" in dt and "voucher" in dt) or "received from" in labels_joined:
         return ROLE_RECEIPT_VOUCHER
-    if "invoice" in dt or "tax invoice" in raw or "invoice no" in labels_joined:
+    if (
+        "invoice" in dt
+        or "tax invoice" in raw
+        or "tax invoice" in type_vals_joined
+        or "bill of supply" in combined
+        or any(w in labels_joined for w in ("invoice no", "inv no", "inv #", "invoice date", "invoice type"))
+        or cls_role == ROLE_PRIMARY_INVOICE
+    ):
         return ROLE_PRIMARY_INVOICE
     if any(w in combined for w in ("supporting", "declaration", "annexure", "certificate", "eway", "e-way")):
         return ROLE_OTHER_SUPPORTING
     return ROLE_UNKNOWN
+
+
+_STAMP_PARTY_RE = re.compile(r"\[(?:rubber\s*)?stamp\s*:\s*([^\]]+)\]", re.I)
+_PAYMENT_INSTRUMENT_RE = re.compile(
+    r"(?i)(?:cheque|chq|utr|rtgs|neft|imps)\s*(?:no\.?|number|#|:|-)?\s*([A-Z0-9]{4,22})"
+)
+
+
+def _looks_like_invoice_id_token(val: str) -> bool:
+    """Return True when a string (e.g. misplaced inside Purchase Entry Date) has an invoice-reference shape."""
+    s = (val or "").strip()
+    if not s or len(s) < 3 or len(s) > 36:
+        return False
+    if normalize_date_str(s)[1]:
+        return False
+    cleaned = re.sub(
+        r"(?i)\b(received|not received|not rec|rec|original|duplicate|triplicate|quadruplicate|extra|copy|nil|yes|no|credit|cash)\b",
+        "",
+        s,
+    ).strip(" /.-")
+    if not cleaned or not any(ch.isdigit() for ch in cleaned):
+        return False
+    if ("/" in cleaned or "-" in cleaned) and any(ch.isalpha() for ch in cleaned):
+        return True
+    tok = _norm_id_token(cleaned)
+    return len(tok) >= 5 and any(ch.isalpha() for ch in tok) and any(ch.isdigit() for ch in tok)
+
+
+def _extract_po_core_tokens(po_raw: str) -> list[str]:
+    """Extract numeric/alphanumeric core tokens (e.g. `064` from `INST-064` or `064/Maint Connection`) ignoring dates."""
+    if not po_raw:
+        return []
+    base = re.sub(r"/\s*\d{1,2}[./-]\d{1,2}[./-]\d{2,4}.*$", "", po_raw).strip()
+    tokens: list[str] = []
+    for part in re.split(r"[/\-\s,]+", base.upper()):
+        part = re.sub(r"[^A-Z0-9]", "", part)
+        if len(part) >= 3 and any(c.isdigit() for c in part) and part not in ("2024", "2025", "2026", "2027"):
+            tokens.append(part)
+    return list(dict.fromkeys(tokens))
 
 
 def extract_linking_signals(page_doc: dict[str, Any], role: Optional[str] = None) -> dict[str, Any]:
@@ -245,12 +394,16 @@ def extract_linking_signals(page_doc: dict[str, Any], role: Optional[str] = None
     buyer_gstin = ""
     party_pan = ""
     invoice_number = ""
+    candidate_invoice_ids: list[str] = []
     purchase_order_number = ""
+    po_core_tokens: list[str] = []
     delivery_note_number = ""
     other_reference = ""
+    payment_refs: list[str] = []
     doc_date = ""
     prev_date_lbl = ""
     all_dates: list[str] = []
+    po_dates: list[str] = []
     taxable_subtotal: Optional[float] = None
     gross_total: Optional[float] = None
     total_amount: Optional[float] = None
@@ -260,6 +413,11 @@ def extract_linking_signals(page_doc: dict[str, Any], role: Optional[str] = None
     def _add_amount(num: float) -> None:
         if num > 0 and all(abs(num - ex) > 0.01 for ex in candidate_amounts):
             candidate_amounts.append(num)
+
+    def _add_candidate_inv(tok: str) -> None:
+        t = _norm_id_token(tok)
+        if t and t not in ("NIL", "NONE", "NA") and t not in candidate_invoice_ids:
+            candidate_invoice_ids.append(t)
 
     # Combine structured fields + grid-table key-value pairs
     all_items: list[tuple[str, str, str, str]] = []
@@ -275,8 +433,13 @@ def extract_linking_signals(page_doc: dict[str, Any], role: Optional[str] = None
         all_items.append((lbl_l, to_snake_case(lbl_l), "checklist_grid", g_val))
 
     for lbl, key, sec, val in all_items:
-        is_buyer_ctx = any(b in sec for b in ("buyer", "billed to", "shipped to", "consignee", "recipient", "billing")) or any(
-            b in lbl for b in ("buyer", "billed to", "shipped to", "consignee")
+        is_buyer_ctx = (
+            any(b in sec for b in ("buyer", "billed to", "shipped to", "consignee", "recipient", "billing"))
+            or any(b in lbl for b in ("buyer", "billed to", "shipped to", "consignee"))
+            or (
+                any(b in lbl for b in ("receiver", "customer"))
+                and any(w in lbl for w in ("signature", "seal", "stamp"))
+            )
         )
 
         gm = _GSTIN_RE.search(val.upper())
@@ -303,40 +466,74 @@ def extract_linking_signals(page_doc: dict[str, Any], role: Optional[str] = None
             if not fallback_company_name and key in ("company_name", "issuer_name", "organization_name"):
                 fallback_company_name = val
 
-        if not signatory_company_name and ("signatory" in lbl or key == "for" or key.startswith("for_")):
-            cleaned_sig = re.sub(r"\[[^\]]*\]", "", val).strip()
-            m_for = re.match(r"^for\s+(.+)$", cleaned_sig, re.I)
-            cand_sig = m_for.group(1).strip() if m_for else (cleaned_sig if (key == "for" or key.startswith("for_")) else "")
-            if cand_sig and cand_sig.lower() not in ("signature", "stamp", "authorised signatory", "authorized signatory"):
-                signatory_company_name = cand_sig
+        if not signatory_company_name and ("signatory" in lbl or "signature" in lbl or key == "for" or key.startswith("for_")):
+            stamp_m = _STAMP_PARTY_RE.search(val)
+            cand_sig = ""
+            if not is_buyer_ctx and stamp_m:
+                stamp_txt = stamp_m.group(1).strip()
+                stamp_head = stamp_txt.split(",")[0].strip()
+                if stamp_head and stamp_head.lower() not in ("present", "stamp present", "rubber stamp present"):
+                    cand_sig = stamp_head
+            if not cand_sig and not is_buyer_ctx:
+                cleaned_sig = re.sub(r"\[[^\]]*\]", "", val).strip()
+                m_for = re.match(r"^for\s+(.+)$", cleaned_sig, re.I)
+                cand_sig = m_for.group(1).strip() if m_for else (cleaned_sig if (key == "for" or key.startswith("for_")) else "")
+            if cand_sig and cand_sig.lower() not in ("signature", "stamp", "authorised signatory", "authorized signatory", "present"):
+                if not (buyer_name and _parties_overlap(_norm_party(cand_sig), _norm_party(buyer_name))):
+                    signatory_company_name = cand_sig
 
         # Strict separation of identifier types
-        is_inv_lbl = any(w in lbl for w in ("invoice no", "invoice number", "inv no", "commercial inv", "bill no")) or (
-            lbl == "#" and any(w in sec for w in ("invoice", "header", "metadata"))
+        is_inv_lbl = (
+            any(w in lbl for w in ("invoice no", "invoice number", "inv no", "commercial inv", "bill no"))
+            or (lbl in ("#", "no", "no.") and any(w in sec for w in ("invoice", "bill", "header", "metadata")))
         )
-        if not invoice_number and is_inv_lbl:
+        is_po_lbl = any(w in lbl for w in ("order no", "po no", "p.o. no", "p.o no", "purchase order", "cust po"))
+        is_dn_lbl = any(w in lbl for w in ("delivery note", "challan no"))
+        is_ref_lbl = any(w in lbl for w in ("reference", "ref no", "utr", "cheque no", "payment"))
+        if is_inv_lbl:
             cleaned_inv = re.sub(
                 r"(?i)\b(received|not received|not rec|rec|original|duplicate|triplicate|quadruplicate|extra|copy|nil|yes|no)\b",
                 "",
                 val,
             ).strip(" /.-")
             if cleaned_inv:
-                invoice_number = _norm_id_token(cleaned_inv.split()[0] if " " in cleaned_inv and "/" not in cleaned_inv else cleaned_inv)
-        elif not purchase_order_number and any(w in lbl for w in ("order no", "po no", "p.o. no", "p.o no", "purchase order", "cust po")):
+                inv_tok = _norm_id_token(cleaned_inv.split()[0] if " " in cleaned_inv and "/" not in cleaned_inv else cleaned_inv)
+                if inv_tok and inv_tok not in ("NIL", "NONE", "NA"):
+                    _add_candidate_inv(inv_tok)
+                    if not invoice_number:
+                        invoice_number = inv_tok
+        elif is_po_lbl:
             po_tok = _norm_id_token(val.split("/")[0] if re.search(r"/\s*\d{2}\.\d{2}\.\d{2,4}", val) else val)
             if po_tok and po_tok != "NIL":
-                purchase_order_number = po_tok
-        elif not delivery_note_number and any(w in lbl for w in ("delivery note", "challan no")):
+                if not purchase_order_number:
+                    purchase_order_number = po_tok
+                for pt in _extract_po_core_tokens(val):
+                    if pt not in po_core_tokens:
+                        po_core_tokens.append(pt)
+            dm_po = re.search(r"\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b", val)
+            if dm_po:
+                iso_po, ok_po = normalize_date_str(dm_po.group(0))
+                if ok_po and iso_po:
+                    po_dates.append(iso_po)
+                    all_dates.append(iso_po)
+        elif not delivery_note_number and is_dn_lbl:
             dn_tok = _norm_id_token(val)
             if dn_tok and dn_tok != "NIL":
                 delivery_note_number = dn_tok
-        elif not other_reference and any(w in lbl for w in ("reference", "ref no", "utr", "cheque no")):
-            ref_tok = _norm_id_token(val)
-            if ref_tok and ref_tok != "NIL":
-                other_reference = ref_tok
+        elif is_ref_lbl:
+            for pm in _PAYMENT_INSTRUMENT_RE.finditer(val):
+                ptok = _norm_id_token(pm.group(1))
+                if len(ptok) >= 4 and ptok not in payment_refs:
+                    payment_refs.append(ptok)
+            if not other_reference and any(w in lbl for w in ("reference", "ref no", "utr", "cheque no")):
+                ref_tok = _norm_id_token(val)
+                if ref_tok and ref_tok not in ("NIL", "CREDIT", "CASH"):
+                    other_reference = ref_tok
+                    if any(ch.isdigit() for ch in ref_tok) and len(ref_tok) >= 4 and ref_tok not in payment_refs:
+                        payment_refs.append(ref_tok)
 
         if any(w in lbl for w in ("date", "dated")) and "due" not in lbl:
-            # Handle composite values like '04/08/25' or '01/09/25' embedded in text
+            # Handle composite values like '04/08/25' or mis-filled invoice numbers in Purchase Entry Date
             d_cand = val
             if not re.match(r"^\d", d_cand):
                 dm = re.search(r"\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b", d_cand)
@@ -350,6 +547,17 @@ def extract_linking_signals(page_doc: dict[str, Any], role: Optional[str] = None
                 if not doc_date or (is_pref and doc_date and "ack" in prev_date_lbl):
                     doc_date = iso
                     prev_date_lbl = lbl
+                elif not doc_date and not is_ack:
+                    doc_date = iso
+                    prev_date_lbl = lbl
+            elif not (is_inv_lbl or is_po_lbl or is_dn_lbl or is_ref_lbl) and resolved_role in SUPPORTING_ROLES and _looks_like_invoice_id_token(val):
+                cleaned_mis = re.sub(
+                    r"(?i)\b(received|not received|not rec|rec|original|duplicate|triplicate|nil)\b",
+                    "",
+                    val,
+                ).strip(" /.-")
+                if cleaned_mis:
+                    _add_candidate_inv(cleaned_mis)
 
         # Financial profile extraction
         is_gross_lbl = (
@@ -372,7 +580,11 @@ def extract_linking_signals(page_doc: dict[str, Any], role: Optional[str] = None
             if m_acct:
                 bank_account = m_acct.group(0)
 
-    # Also inspect raw_ocr dates on signature/entry notes & table totals
+    # Promote misplaced invoice candidate on checklist only if primary invoice slot stayed blank
+    if not invoice_number and candidate_invoice_ids:
+        invoice_number = candidate_invoice_ids[0]
+
+    # Also inspect table totals & multi-scalar amount inference
     for tbl_tot in _extract_table_totals(page_doc):
         _add_amount(tbl_tot)
         if resolved_role == ROLE_PRIMARY_INVOICE and gross_total is None and tbl_tot >= max(candidate_amounts, default=0):
@@ -402,12 +614,21 @@ def extract_linking_signals(page_doc: dict[str, Any], role: Optional[str] = None
         elif candidate_amounts:
             total_amount = max(candidate_amounts) if resolved_role == ROLE_PRIMARY_INVOICE else candidate_amounts[0]
 
-    seq_m = _PAGE_SEQ_RE.search(raw) or _PAGE_SEQ_RE.search(str(page_doc.get("document_type") or ""))
+    # Infer taxable_subtotal & gross_total cleanly when supporting checklist lists multiple `Amount` boxes
+    if taxable_subtotal is None and len(candidate_amounts) >= 2:
+        hi = max(candidate_amounts)
+        lo_cands = [x for x in candidate_amounts if 0.5 * hi <= x < hi - 1.0]
+        if gross_total is None:
+            gross_total = hi
+        if lo_cands and taxable_subtotal is None:
+            taxable_subtotal = max(lo_cands)
+
+    seq_m = _PAGE_SEQ_RE.search(raw) or _PAGE_SEQ_RE.search(_doc_type_text(page_doc))
     page_seq = (int(seq_m.group(1)), int(seq_m.group(2))) if seq_m else None
 
     return {
         "role": resolved_role,
-        "document_type": str(page_doc.get("document_type") or "Unknown"),
+        "document_type": _doc_type_text(page_doc) or "Unknown",
         "party_name": party_name,
         "party_name_norm": _norm_party(party_name),
         "party_gstin": party_gstin,
@@ -415,11 +636,15 @@ def extract_linking_signals(page_doc: dict[str, Any], role: Optional[str] = None
         "buyer_name": buyer_name,
         "buyer_gstin": buyer_gstin,
         "invoice_number": invoice_number,
+        "candidate_invoice_ids": candidate_invoice_ids,
         "purchase_order_number": purchase_order_number,
+        "po_core_tokens": po_core_tokens,
         "delivery_note_number": delivery_note_number,
         "other_reference": other_reference,
+        "payment_refs": payment_refs,
         "date": doc_date,
         "all_dates": sorted(set(all_dates)),
+        "po_dates": sorted(set(po_dates)),
         "total_amount": total_amount,
         "taxable_subtotal": taxable_subtotal,
         "gross_total": gross_total,
@@ -506,15 +731,29 @@ def evaluate_page_pair(
 
     # Check PO / DN / Amt before invoice conflict check so 1-char OCR typo with strong corroboration can suggest
     amt_ok = _amounts_match(sig_a, sig_b)
+    taxable_and_gross_match = bool(
+        sig_a.get("taxable_subtotal") is not None
+        and sig_b.get("taxable_subtotal") is not None
+        and sig_a.get("gross_total") is not None
+        and sig_b.get("gross_total") is not None
+        and abs(float(sig_a["taxable_subtotal"]) - float(sig_b["taxable_subtotal"])) <= 1.0
+        and abs(float(sig_a["gross_total"]) - float(sig_b["gross_total"])) <= 1.0
+    )
     po_match = bool(
         sig_a.get("purchase_order_number")
         and sig_b.get("purchase_order_number")
         and sig_a["purchase_order_number"] == sig_b["purchase_order_number"]
     )
+    po_core_match = bool(
+        set(sig_a.get("po_core_tokens") or []) & set(sig_b.get("po_core_tokens") or [])
+    )
     dn_match = bool(
         sig_a.get("delivery_note_number")
         and sig_b.get("delivery_note_number")
         and sig_a["delivery_note_number"] == sig_b["delivery_note_number"]
+    )
+    payment_ref_match = bool(
+        set(sig_a.get("payment_refs") or []) & set(sig_b.get("payment_refs") or [])
     )
     bank_match = bool(
         sig_a.get("bank_account")
@@ -525,9 +764,38 @@ def evaluate_page_pair(
         set(sig_a.get("all_dates") or ([sig_a["date"]] if sig_a.get("date") else []))
         & set(sig_b.get("all_dates") or ([sig_b["date"]] if sig_b.get("date") else []))
     )
+    po_date_overlap = bool(
+        set(sig_a.get("po_dates") or []) & set(sig_b.get("all_dates") or [])
+    ) or bool(
+        set(sig_b.get("po_dates") or []) & set(sig_a.get("all_dates") or [])
+    )
 
     if inv_a and inv_b and inv_a != inv_b:
-        if _is_ocr_confusable_inv_match(inv_a, inv_b) and amt_ok and (date_overlap or same_party or po_match or dn_match or bank_match):
+        if _is_ocr_confusable_inv_match(inv_a, inv_b) and amt_ok and (
+            date_overlap or same_party or po_match or dn_match or bank_match or payment_ref_match
+        ):
+            # High-confidence visual OCR lookalike on long IDs (e.g. GRES/02332/2526 ~ GRE8/02332/2526)
+            # corroborated by multiple independent anchors (`po_match + bank_match`) auto-groups safely.
+            supp_date_ok = True
+            if ra in PRIMARY_ACCOUNTING_ROLES and rb == ROLE_INWARD_CHECKLIST and sig_a.get("date") and sig_b.get("date"):
+                supp_date_ok = any(sd >= sig_a["date"] for sd in (sig_b.get("all_dates") or [sig_b["date"]]))
+            elif rb in PRIMARY_ACCOUNTING_ROLES and ra == ROLE_INWARD_CHECKLIST and sig_b.get("date") and sig_a.get("date"):
+                supp_date_ok = any(sd >= sig_b["date"] for sd in (sig_a.get("all_dates") or [sig_a["date"]]))
+
+            if (
+                len(inv_a) >= 10
+                and (po_match or dn_match or payment_ref_match)
+                and bank_match
+                and (supp_date_ok or po_date_overlap)
+            ):
+                return {
+                    "decision": "auto_group",
+                    "confidence": "high",
+                    "score": 90 + (4 if same_party else 0) + (2 if is_adjacent else 0),
+                    "reasons": [
+                        f"Invoice number matches under visual OCR lookalike ({inv_a} ~ {inv_b}) corroborated by PO/DN, Bank Account, and Amount."
+                    ],
+                }
             return {
                 "decision": "suggested_group",
                 "confidence": "medium",
@@ -577,9 +845,9 @@ def evaluate_page_pair(
             supp_dates = supp.get("all_dates") or [supp["date"]]
             date_ok = any(sd >= prim["date"] for sd in supp_dates)
 
-        # Strong evidence: matching invoice_number + (amount or party or adjacent)
-        if inv_match and (amt_ok or same_party) and date_ok:
-            score = 90 + (5 if amt_ok else 0) + (5 if same_party else 0) + (2 if is_adjacent else 0)
+        # Strong evidence: matching invoice_number + (amount or party or payment_ref)
+        if inv_match and (amt_ok or same_party or payment_ref_match) and date_ok:
+            score = 90 + (5 if amt_ok else 0) + (5 if same_party else 0) + (3 if payment_ref_match else 0) + (2 if is_adjacent else 0)
             return {
                 "decision": "auto_group",
                 "confidence": "high",
@@ -603,12 +871,27 @@ def evaluate_page_pair(
                     f"Matching invoice_number ({inv_a}) with corroborating {'date' if date_overlap else 'adjacency'} for primary & supporting doc (amount/party missing on one page); confirmation required."
                 ],
             }
-        if (po_match or dn_match) and amt_ok and (same_party or bank_match or date_overlap) and date_ok:
+        if (po_match or dn_match or payment_ref_match) and amt_ok and (same_party or bank_match or date_overlap) and date_ok:
             return {
                 "decision": "auto_group",
                 "confidence": "high",
-                "score": 85 + (2 if is_adjacent else 0),
-                "reasons": ["Matching PO/Delivery Note number, amount, and corroborating party/date."],
+                "score": 85 + (3 if taxable_and_gross_match else 0) + (2 if is_adjacent else 0),
+                "reasons": ["Matching PO/Delivery Note/Payment reference, amount, and corroborating party/bank/date."],
+            }
+        if same_party and bank_match and amt_ok and date_ok and is_adjacent and not (inv_a and inv_b):
+            return {
+                "decision": "auto_group",
+                "confidence": "high",
+                "score": 83 + (4 if taxable_and_gross_match else 0) + (3 if po_core_match else 0),
+                "reasons": ["Matching supplier identity, bank account, amount profile, date order, and scan adjacency."],
+            }
+        if same_party and taxable_and_gross_match and date_ok and is_adjacent and not (inv_a and inv_b):
+            return {
+                "decision": "auto_group",
+                "confidence": "high",
+                "score": 78 + (4 if bank_match else 0) + (3 if po_core_match else 0),
+                "requires_margin_check": True,
+                "reasons": ["Matching supplier identity, taxable subtotal + gross total, date order, and scan adjacency."],
             }
         if (po_match or dn_match) and amt_ok and (same_party or bank_match) and not date_ok:
             return {
@@ -621,11 +904,20 @@ def evaluate_page_pair(
             }
 
         # Medium evidence: supporting doc with matching amount + date sanity (+ same party / bank / date overlap / adjacent), missing invoice_no -> suggest only
-        if amt_ok and date_ok and (same_party or bank_match or date_overlap or is_adjacent) and not (inv_a and inv_b):
+        if amt_ok and date_ok and (same_party or bank_match or payment_ref_match or po_core_match or date_overlap or is_adjacent) and not (inv_a and inv_b):
             return {
                 "decision": "suggested_group",
                 "confidence": "medium",
-                "score": 55 + (5 if same_party else 0) + (5 if date_overlap else 0) + (4 if bank_match else 0) + (2 if is_adjacent else 0),
+                "score": (
+                    55
+                    + (8 if taxable_and_gross_match else 0)
+                    + (5 if same_party else 0)
+                    + (5 if date_overlap else 0)
+                    + (4 if bank_match else 0)
+                    + (4 if payment_ref_match else 0)
+                    + (3 if po_core_match else 0)
+                    + (2 if is_adjacent else 0)
+                ),
                 "reasons": ["Supporting document matches amount/date/corroborating signals but lacks matching invoice_number; confirmation required."],
             }
 
@@ -668,18 +960,31 @@ def analyze_and_group_vouchers(
     # Pass 1: Build inverted candidate indices for O(N) average scaling on 600-1,200 page batches
     # without excluding non-adjacent pages or supporting docs with missing references.
     by_ocr_inv: dict[str, list[int]] = {}
+    by_skel_inv: dict[str, list[int]] = {}
     by_po: dict[str, list[int]] = {}
+    by_po_core: dict[str, list[int]] = {}
     by_dn: dict[str, list[int]] = {}
+    by_pay_ref: dict[str, list[int]] = {}
+    by_bank: dict[str, list[int]] = {}
     by_amt_bucket: dict[int, list[int]] = {}
 
     for idx, a in enumerate(analyzed):
         sig = a["signal"]
         if sig.get("invoice_number"):
-            by_ocr_inv.setdefault(_ocr_canonical_id(sig["invoice_number"]), []).append(idx)
+            inv_val = sig["invoice_number"]
+            by_ocr_inv.setdefault(_ocr_canonical_id(inv_val), []).append(idx)
+            if len(inv_val) >= 5:
+                by_skel_inv.setdefault(_ocr_skeleton_id(inv_val), []).append(idx)
         if sig.get("purchase_order_number"):
             by_po.setdefault(sig["purchase_order_number"], []).append(idx)
+        for pt in sig.get("po_core_tokens") or []:
+            by_po_core.setdefault(pt, []).append(idx)
         if sig.get("delivery_note_number"):
             by_dn.setdefault(sig["delivery_note_number"], []).append(idx)
+        for pr in sig.get("payment_refs") or []:
+            by_pay_ref.setdefault(pr, []).append(idx)
+        if sig.get("bank_account"):
+            by_bank.setdefault(sig["bank_account"], []).append(idx)
         seen_buckets: set[int] = set()
         for amt_key in ("total_amount", "taxable_subtotal", "gross_total"):
             v = sig.get(amt_key)
@@ -702,19 +1007,34 @@ def analyze_and_group_vouchers(
 
         cand_indices: set[int] = set()
         if sig_i.get("invoice_number"):
-            cand_indices.update(by_ocr_inv.get(_ocr_canonical_id(sig_i["invoice_number"]), []))
+            inv_val = sig_i["invoice_number"]
+            cand_indices.update(by_ocr_inv.get(_ocr_canonical_id(inv_val), []))
+            if len(inv_val) >= 5:
+                cand_indices.update(by_skel_inv.get(_ocr_skeleton_id(inv_val), []))
         if sig_i.get("purchase_order_number"):
             cand_indices.update(by_po.get(sig_i["purchase_order_number"], []))
+        for pt in sig_i.get("po_core_tokens") or []:
+            c_po = by_po_core.get(pt, [])
+            if len(c_po) <= 25:
+                cand_indices.update(c_po)
         if sig_i.get("delivery_note_number"):
             cand_indices.update(by_dn.get(sig_i["delivery_note_number"], []))
+        for pr in sig_i.get("payment_refs") or []:
+            cand_indices.update(by_pay_ref.get(pr, []))
+        if sig_i.get("bank_account"):
+            cand_indices.update(by_bank.get(sig_i["bank_account"], []))
         for amt_key in ("total_amount", "taxable_subtotal", "gross_total"):
             v = sig_i.get(amt_key)
             if v is not None:
-                cand_indices.update(by_amt_bucket.get(int(round(float(v))), []))
+                c_amt = by_amt_bucket.get(int(round(float(v))), [])
+                if len(c_amt) <= 25:
+                    cand_indices.update(c_amt)
         for v in sig_i.get("candidate_amounts") or []:
-            cand_indices.update(by_amt_bucket.get(int(round(float(v))), []))
-        # Always include ±3 adjacency window (covers continuation pages & adjacent supporting docs)
-        for adj_j in range(max(0, i - 3), min(n_docs, i + 4)):
+            c_amt = by_amt_bucket.get(int(round(float(v))), [])
+            if len(c_amt) <= 25:
+                cand_indices.update(c_amt)
+        # Always include ±5 adjacency window (covers continuation pages & adjacent supporting docs even in dense recurring batches)
+        for adj_j in range(max(0, i - 5), min(n_docs, i + 6)):
             cand_indices.add(adj_j)
 
         for j in sorted(cand_indices):
@@ -730,8 +1050,34 @@ def analyze_and_group_vouchers(
                 prox = -abs(j - i)
                 candidate_edges.append((dec_rank, score, prox, i, j, ev))
 
+    # Ambiguity / Margin Gate (>= 15-point margin over runner-up required when pairing lacks explicit ID)
+    best_by_support: dict[int, list[tuple[int, int, int]]] = {}
+    best_by_primary: dict[int, list[tuple[int, int, int]]] = {}
+    for dec_rank, score, prox, i, j, ev in candidate_edges:
+        if analyzed[j]["signal"]["role"] not in PRIMARY_ACCOUNTING_ROLES:
+            best_by_support.setdefault(j, []).append((score, prox, i))
+            best_by_primary.setdefault(i, []).append((score, prox, j))
+
+    filtered_edges: list[tuple[int, int, int, int, int, dict[str, Any]]] = []
+    for dec_rank, score, prox, i, j, ev in candidate_edges:
+        if dec_rank == 2 and ev.get("requires_margin_check"):
+            comp_supp = sorted([s for s, _p, pi in best_by_support.get(j, []) if pi != i], reverse=True)
+            comp_prim = sorted([s for s, _p, pj in best_by_primary.get(i, []) if pj != j], reverse=True)
+            top_comp = max(comp_supp[0] if comp_supp else -100, comp_prim[0] if comp_prim else -100)
+            if top_comp >= score - 14:
+                dec_rank = 1
+                ev = {
+                    **ev,
+                    "decision": "suggested_group",
+                    "confidence": "medium",
+                    "reasons": list(ev.get("reasons") or []) + [
+                        "Competes closely with another same-supplier recurring invoice in batch; confirmation required."
+                    ],
+                }
+        filtered_edges.append((dec_rank, score, prox, i, j, ev))
+
     # Sort highest evidence & closest proximity first
-    candidate_edges.sort(key=lambda e: (e[0], e[1], e[2]), reverse=True)
+    candidate_edges = sorted(filtered_edges, key=lambda e: (e[0], e[1], e[2]), reverse=True)
 
     # Pass 2: One-to-one optimal assignment using union-find for auto-grouped chains
     parent_map: dict[int, int] = {idx: idx for idx in range(len(analyzed))}
@@ -909,7 +1255,8 @@ def consolidate_transaction_pages(
         classified.append({"page_index": idx + 1, "role": role, "signals": sig, "doc": p})
 
     primaries = [c for c in classified if c["role"] in PRIMARY_ACCOUNTING_ROLES]
-    primary_entry = primaries[0] if primaries else classified[0]
+    non_supporting = [c for c in classified if c["role"] not in SUPPORTING_ROLES]
+    primary_entry = primaries[0] if primaries else (non_supporting[0] if non_supporting else classified[0])
     continuations = [
         c
         for c in classified
@@ -962,7 +1309,7 @@ def consolidate_transaction_pages(
 
     return {
         "document_id": document_id,
-        "document_type": primary_doc.get("document_type") or "Unknown",
+        "document_type": _doc_type_text(primary_doc) or "Unknown",
         "primary_role": primary_entry["role"],
         "page_count": page_count,
         "document_count": doc_count,

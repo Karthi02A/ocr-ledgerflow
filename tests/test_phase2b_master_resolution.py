@@ -144,13 +144,14 @@ def test_missing_ledger_proposal_parent_group_and_sales_vs_purchase():
 def test_duplicate_prevention_approval_gate_and_failed_creation(tmp_path):
     snap = _base_snapshot()
     audit_path = tmp_path / "master_audit.jsonl"
+    snap_path = tmp_path / "snap.json"
 
     # Must require explicit user approval
     with pytest.raises(ValueError, match="Explicit user approval"):
         create_tally_ledger(
             snapshot=snap, tally_cfg=_tally_cfg(), ledger_name="NEW VENDOR",
             parent_group="Sundry Creditors", voucher_type="Purchase", role="party",
-            approved_by_user=False, audit_path=audit_path,
+            approved_by_user=False, snapshot_path=snap_path, audit_path=audit_path,
         )
 
     # Duplicate normalized name prevented
@@ -158,7 +159,7 @@ def test_duplicate_prevention_approval_gate_and_failed_creation(tmp_path):
         create_tally_ledger(
             snapshot=snap, tally_cfg=_tally_cfg(), ledger_name="alcheme sales pvt ltd",
             parent_group="Sundry Creditors", voucher_type="Purchase", role="party",
-            approved_by_user=True, audit_path=audit_path,
+            approved_by_user=True, snapshot_path=snap_path, audit_path=audit_path,
         )
 
     # Duplicate GSTIN prevented
@@ -166,7 +167,7 @@ def test_duplicate_prevention_approval_gate_and_failed_creation(tmp_path):
         create_tally_ledger(
             snapshot=snap, tally_cfg=_tally_cfg(), ledger_name="DIFFERENT NAME",
             parent_group="Sundry Creditors", voucher_type="Purchase", role="party",
-            gstin="33AACCA3396G1ZU", approved_by_user=True, audit_path=audit_path,
+            gstin="33AACCA3396G1ZU", approved_by_user=True, snapshot_path=snap_path, audit_path=audit_path,
         )
 
     # Incompatible parent group prevented
@@ -174,14 +175,14 @@ def test_duplicate_prevention_approval_gate_and_failed_creation(tmp_path):
         create_tally_ledger(
             snapshot=snap, tally_cfg=_tally_cfg(), ledger_name="NEW VENDOR",
             parent_group="Sundry Debtors", voucher_type="Purchase", role="party",
-            approved_by_user=True, audit_path=audit_path,
+            approved_by_user=True, snapshot_path=snap_path, audit_path=audit_path,
         )
 
     # Failed Tally creation returns ok=False and logs failure
     fail_res = create_tally_ledger(
         snapshot=snap, tally_cfg=_tally_cfg(), ledger_name="NEW VENDOR",
         parent_group="Sundry Creditors", voucher_type="Purchase", role="party",
-        approved_by_user=True, audit_path=audit_path,
+        approved_by_user=True, snapshot_path=snap_path, audit_path=audit_path,
         post_fn=lambda _xml: {"ok": False, "error": "Tally LINEERROR: Test failure"},
     )
     assert not fail_res["ok"] and not fail_res["created"] and not fail_res["verified_in_snapshot"]

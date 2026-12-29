@@ -31,7 +31,48 @@ def _load_aries_extracted() -> dict:
 
 
 def _load_snapshot() -> dict:
-    return json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
+    from datetime import datetime, timezone
+    return {
+        "company_name": "Voucher OCR Demo",
+        "company_gstin": "",
+        "starting_from": "20250401",
+        "synced_at": datetime.now(timezone.utc).isoformat(),
+        "groups": [
+            {"group_name": "Primary", "parent_group": ""},
+            {"group_name": "Current Liabilities", "parent_group": "Primary"},
+            {"group_name": "Current Assets", "parent_group": "Primary"},
+            {"group_name": "Sundry Creditors", "parent_group": "Current Liabilities"},
+            {"group_name": "Sundry Debtors", "parent_group": "Current Assets"},
+            {"group_name": "Purchase Accounts", "parent_group": "Primary"},
+            {"group_name": "Sales Accounts", "parent_group": "Primary"},
+            {"group_name": "Indirect Expenses", "parent_group": "Primary"},
+            {"group_name": "Duties & Taxes", "parent_group": "Current Liabilities"},
+        ],
+        "group_ancestors": {
+            "Sundry Creditors": ["Sundry Creditors", "Current Liabilities", "Primary"],
+            "Sundry Debtors": ["Sundry Debtors", "Current Assets", "Primary"],
+            "Purchase Accounts": ["Purchase Accounts", "Primary"],
+            "Sales Accounts": ["Sales Accounts", "Primary"],
+            "Indirect Expenses": ["Indirect Expenses", "Primary"],
+            "Duties & Taxes": ["Duties & Taxes", "Current Liabilities", "Primary"],
+        },
+        "ledgers": [
+            {"ledger_name": "Test Purchases", "parent_group": "Purchase Accounts"},
+            {"ledger_name": "Input CGST @ 9%", "parent_group": "Duties & Taxes"},
+            {"ledger_name": "Input SGST @ 9%", "parent_group": "Duties & Taxes"},
+            {"ledger_name": "Input CGST @ 2.5%", "parent_group": "Duties & Taxes"},
+            {"ledger_name": "Input SGST @ 2.5%", "parent_group": "Duties & Taxes"},
+            {"ledger_name": "Round Off", "parent_group": "Indirect Expenses"},
+            {"ledger_name": "Test Supplier A", "parent_group": "Sundry Creditors"},
+            {"ledger_name": "ARIES INDUSTRIES", "parent_group": "Sundry Creditors", "gstin": "33AASFA2066J1ZC"},
+        ],
+        "voucher_types": [
+            {"voucher_type_name": "Purchase", "underlying_type": "Purchase", "is_active": True, "affects_stock": False},
+            {"voucher_type_name": "Sales", "underlying_type": "Sales", "is_active": True, "affects_stock": False},
+        ],
+        "units": [],
+        "stock_items": [],
+    }
 
 
 def _load_snapshot_without_aries() -> dict:

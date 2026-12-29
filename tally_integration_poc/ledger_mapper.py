@@ -123,6 +123,35 @@ def save_approved_mapping(
     return entry
 
 
+def save_approved_stock_item_mapping(
+    *,
+    company_name: str,
+    extracted_name: str,
+    target_stock_item: str,
+    approved_by: str = "human_reviewer",
+    approved_path: Path = DEFAULT_APPROVED_PATH,
+) -> dict[str, Any]:
+    """Persist a human-approved OCR product description -> Tally Stock Item alias mapping."""
+    data = load_approved_mappings(approved_path)
+    stock_maps = data.setdefault("stock_item_mappings", {})
+    key = f"{company_name.strip().lower()}||{normalize_ledger_name(extracted_name)}"
+    clean_target = target_stock_item.strip()
+    existing = stock_maps.get(key)
+    entry = {
+        "company_name": company_name.strip(),
+        "extracted_name": extracted_name.strip(),
+        "normalized_extracted_name": normalize_ledger_name(extracted_name),
+        "target_stock_item": clean_target,
+        "approved_by": approved_by,
+    }
+    if existing and existing.get("target_stock_item") and existing["target_stock_item"] != clean_target:
+        entry["previous_target_stock_item"] = existing["target_stock_item"]
+    stock_maps[key] = entry
+    approved_path.parent.mkdir(parents=True, exist_ok=True)
+    approved_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return entry
+
+
 def _similarity_score(a: str, b: str) -> float:
     na, nb = normalize_ledger_name(a), normalize_ledger_name(b)
     if not na or not nb:
@@ -478,19 +507,45 @@ def map_unit_name(
     return {"extracted_unit": raw, "matched_unit": None, "match_status": "UNMATCHED", "confidence_score": 0.0, "reason": f"Unit '{raw}' not found in synced Tally units."}
 
 
+_STOCK_METADATA_LINE_RE = re.compile(
+    r"^(?:batch(?:\s*no)?|lot(?:\s*no)?|hsn(?:\s*/\s*sac)?|sac|serial(?:\s*no)?|sl\.?\s*no|s/n|part\s*no|mfg(?:\s*date)?|exp(?:\s*date)?|make|model|mrp|rate|qty)\b\s*[:\-]",
+    re.IGNORECASE,
+)
+
+
+def _stock_item_candidate_names(raw: str) -> list[str]:
+    """Build ordered fallback item-name candidates without secondary OCR metadata lines."""
+    lines = [ln.strip() for ln in (raw or "").splitlines() if ln.strip()]
+    if len(lines) <= 1:
+        return []
+    candidates: list[str] = []
+    non_meta = [ln for ln in lines if not _STOCK_METADATA_LINE_RE.match(ln)]
+    if non_meta and len(non_meta) < len(lines):
+        joined = " ".join(non_meta).strip()
+        if joined and joined != raw:
+            candidates.append(joined)
+    first_line = lines[0].strip()
+    if first_line and first_line != raw and first_line not in candidates:
+        candidates.append(first_line)
+    return candidates
+
+
 def map_stock_item_name(
     extracted_name: str,
     snapshot: dict[str, Any] | None,
     *,
+    approved_mappings: dict[str, Any] | None = None,
     fuzzy_threshold: float = 0.84,
     ambiguity_margin: float = 0.05,
 ) -> dict[str, Any]:
     """
     Confidence-based matching of an OCR product/line-item description against synced Tally stock items.
-    Never auto-approves fuzzy or ambiguous matches and never invents missing stock items.
+    Checks exact match, approved historical Stock Item aliases, normalized match, and primary-line fallback
+    (stripping secondary OCR lines like `Batch : ...`). Never invents missing stock items.
     """
     raw = (extracted_name or "").strip()
     items = list((snapshot or {}).get("stock_items") or [])
+    company_name = str((snapshot or {}).get("company_name") or "").strip().lower()
     if not items:
         return {
             "extracted_name": raw,
@@ -551,9 +606,69 @@ def map_stock_item_name(
             "requires_human_approval": False,
         }
 
+    line_candidates = _stock_item_candidate_names(raw)
+    stock_alias_map = (approved_mappings or {}).get("stock_item_mappings") or {}
+    if stock_alias_map and company_name:
+        for cand in [raw, *line_candidates]:
+            nc = normalize_ledger_name(cand)
+            if not nc:
+                continue
+            hit = stock_alias_map.get(f"{company_name}||{nc}")
+            if hit and hit.get("target_stock_item"):
+                found_si = [si for si in items if (si.get("stock_item_name") or "").strip() == hit["target_stock_item"]]
+                if len(found_si) == 1:
+                    m = found_si[0]
+                    return {
+                        "extracted_name": raw,
+                        "matched_stock_item": m["stock_item_name"],
+                        "matched_parent_group": m.get("parent_group") or "",
+                        "base_units": m.get("base_units") or "",
+                        "match_method": "approved_stock_mapping",
+                        "match_status": "MATCHED",
+                        "confidence_score": 0.98,
+                        "reason": f"Matched via approved Stock Item alias to '{m['stock_item_name']}'.",
+                        "alternative_candidates": [],
+                        "requires_human_approval": False,
+                    }
+
+    for cand in line_candidates:
+        c_exact = [si for si in items if (si.get("stock_item_name") or "").strip() == cand]
+        if len(c_exact) == 1:
+            m = c_exact[0]
+            return {
+                "extracted_name": raw,
+                "matched_stock_item": m["stock_item_name"],
+                "matched_parent_group": m.get("parent_group") or "",
+                "base_units": m.get("base_units") or "",
+                "match_method": "primary_line_exact",
+                "match_status": "MATCHED",
+                "confidence_score": 0.98,
+                "reason": f"Matched primary item line '{cand}' to Tally stock item '{m['stock_item_name']}'.",
+                "alternative_candidates": [],
+                "requires_human_approval": False,
+            }
+        norm_cand = normalize_ledger_name(cand)
+        if norm_cand:
+            c_norm = [si for si in items if normalize_ledger_name(si.get("stock_item_name") or "") == norm_cand]
+            if len(c_norm) == 1:
+                m = c_norm[0]
+                return {
+                    "extracted_name": raw,
+                    "matched_stock_item": m["stock_item_name"],
+                    "matched_parent_group": m.get("parent_group") or "",
+                    "base_units": m.get("base_units") or "",
+                    "match_method": "primary_line_normalized",
+                    "match_status": "MATCHED",
+                    "confidence_score": 0.97,
+                    "reason": f"Normalized primary item line '{cand}' to Tally stock item '{m['stock_item_name']}'.",
+                    "alternative_candidates": [],
+                    "requires_human_approval": False,
+                }
+
+    score_target = line_candidates[0] if line_candidates else raw
     scored = []
     for si in items:
-        sc = _similarity_score(raw, si.get("stock_item_name") or "")
+        sc = _similarity_score(score_target, si.get("stock_item_name") or "")
         scored.append({
             "stock_item_name": si["stock_item_name"],
             "parent_group": si.get("parent_group") or "",

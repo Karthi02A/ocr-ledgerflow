@@ -540,3 +540,550 @@ def test_separate_tax_rate_and_tax_amount_fields_resolve_rate_pct():
         ("SGST", "9.00", "985.05"),
     ]
 
+
+def test_standard_control_ledger_and_mixed_capex_opex_item_splitting():
+    """Standard-ledger company routes party to Sundry Creditors and splits Pen (CapEx) vs Ink (OpEx) across ledgers."""
+    from engine.accounting_prep import prepare_accounting_proposal
+
+    doc = {
+        "document_type": "Tax Invoice",
+        "fields": [
+            {"section": "Header", "original_label": "Seller Name", "generated_key": "seller_name", "raw_value": "ABC STATIONERS", "source_page": 1},
+            {"section": "Header", "original_label": "Seller GSTIN", "generated_key": "seller_gstin", "raw_value": "33AASFA2066J1ZC", "source_page": 1},
+            {"section": "Header", "original_label": "Buyer Name", "generated_key": "buyer_name", "raw_value": "CLIENT CORP", "source_page": 1},
+            {"section": "Header", "original_label": "Buyer GSTIN", "generated_key": "buyer_gstin", "raw_value": "33AACCR8740B1ZP", "source_page": 1},
+            {"section": "Invoice Details", "original_label": "Invoice No.", "generated_key": "invoice_no", "raw_value": "INV-MIX-1", "source_page": 1},
+            {"section": "Invoice Details", "original_label": "Dated", "generated_key": "dated", "raw_value": "2025-09-01", "source_page": 1},
+            {"section": "Summary", "original_label": "Sub Total", "generated_key": "sub_total", "raw_value": "700.00", "source_page": 1},
+            {"section": "Summary", "original_label": "CGST @ 9%", "generated_key": "cgst", "raw_value": "63.00", "source_page": 1},
+            {"section": "Summary", "original_label": "SGST @ 9%", "generated_key": "sgst", "raw_value": "63.00", "source_page": 1},
+            {"section": "Summary", "original_label": "Total", "generated_key": "total", "raw_value": "826.00", "source_page": 1},
+        ],
+        "tables": [
+            {
+                "headers": ["Description", "Qty", "Rate", "Amount"],
+                "rows": [
+                    ["Parker Pen", "1", "500.00", "500.00"],
+                    ["Printer Ink Bottle", "2", "100.00", "200.00"],
+                ],
+            }
+        ],
+    }
+    snap = {
+        "company_name": "CLIENT CORP",
+        "company_gstin": "33AACCR8740B1ZP",
+        "ledgers": [
+            {"ledger_name": "Sundry Creditors", "parent_group": "Sundry Creditors"},
+            {"ledger_name": "Purchases", "parent_group": "Purchase Accounts"},
+            {"ledger_name": "Office Equipment", "parent_group": "Fixed Assets"},
+            {"ledger_name": "Printing & Stationery", "parent_group": "Indirect Expenses"},
+            {"ledger_name": "Input CGST @ 9%", "parent_group": "Duties & Taxes"},
+            {"ledger_name": "Input SGST @ 9%", "parent_group": "Duties & Taxes"},
+        ],
+        "group_ancestors": {
+            "Sundry Creditors": ["Current Liabilities", "Sundry Creditors"],
+            "Purchase Accounts": ["Purchase Accounts"],
+            "Fixed Assets": ["Fixed Assets"],
+            "Indirect Expenses": ["Indirect Expenses"],
+            "Duties & Taxes": ["Current Liabilities", "Duties & Taxes"],
+        },
+        "voucher_types": [{"name": "Purchase", "parent": "Purchase"}],
+    }
+    prop = prepare_accounting_proposal(
+        batch_id="b_test",
+        file_id="v_mix",
+        doc=doc,
+        snapshot=snap,
+        tally_cfg={"client_company_name": "CLIENT CORP", "client_company_gstin": "33AACCR8740B1ZP"},
+        approved_mappings={},
+    )
+    assert prop["can_confirm"] is True
+    assert prop["is_balanced"] is True
+    assert "ABC STATIONERS" in prop["proposed_narration"]
+    assert "33AASFA2066J1ZC" in prop["proposed_narration"]
+    assert [(s["expenditure_type"], s["assigned_ledger"]) for s in prop["stock_item_rows"]] == [
+        ("CAPEX", "Office Equipment"),
+        ("OPEX", "Printing & Stationery"),
+    ]
+    row_pairs = [(r["ledger"], r["debit"], r["credit"]) for r in prop["ledger_rows"]]
+    assert ("Office Equipment", 500.0, 0.0) in row_pairs
+    assert ("Printing & Stationery", 200.0, 0.0) in row_pairs
+    assert ("Sundry Creditors", 0.0, 826.0) in row_pairs
+
+    prop_ov = prepare_accounting_proposal(
+        batch_id="b_test",
+        file_id="v_mix",
+        doc=doc,
+        snapshot=snap,
+        tally_cfg={"client_company_name": "CLIENT CORP", "client_company_gstin": "33AACCR8740B1ZP"},
+        approved_mappings={},
+        item_ledger_overrides={"1": "Purchases", "2": "Purchases"},
+    )
+    ov_pairs = [(r["ledger"], r["debit"], r["credit"]) for r in prop_ov["ledger_rows"]]
+    assert ("Purchases", 700.0, 0.0) in ov_pairs
+
+
+def test_phase2_inventory_entries_xml_and_stock_item_creation(tmp_path):
+    """Phase 2: Invoice Voucher View emits ALLINVENTORYENTRIES.LIST and create_tally_stock_item enforces approval."""
+    import pytest
+    from engine.accounting_prep import create_tally_stock_item, generate_voucher_xml_preview
+
+    snap = {
+        "company_name": "CLIENT CORP",
+        "company_gstin": "33AACCR8740B1ZP",
+        "ledgers": [
+            {"ledger_name": "Sundry Creditors", "parent_group": "Sundry Creditors"},
+            {"ledger_name": "Purchases", "parent_group": "Purchase Accounts"},
+            {"ledger_name": "Office Equipment", "parent_group": "Fixed Assets"},
+            {"ledger_name": "Input CGST @ 9%", "parent_group": "Duties & Taxes"},
+            {"ledger_name": "Input SGST @ 9%", "parent_group": "Duties & Taxes"},
+        ],
+        "group_ancestors": {
+            "Sundry Creditors": ["Current Liabilities", "Sundry Creditors"],
+            "Purchase Accounts": ["Purchase Accounts"],
+            "Fixed Assets": ["Fixed Assets"],
+            "Duties & Taxes": ["Current Liabilities", "Duties & Taxes"],
+        },
+        "units": [{"unit_name": "NOS"}],
+        "stock_items": [{"stock_item_name": "Printer Ink Bottle", "parent_group": "Primary", "base_units": "NOS"}],
+    }
+    entries = [
+        {"ledger_name": "Office Equipment", "is_deemed_positive": "Yes", "amount": -500.0, "role": "expense_or_purchase", "is_party_ledger": False},
+        {"ledger_name": "Purchases", "is_deemed_positive": "Yes", "amount": -200.0, "role": "expense_or_purchase", "is_party_ledger": False},
+        {"ledger_name": "Input CGST @ 9%", "is_deemed_positive": "Yes", "amount": -63.0, "role": "tax", "is_party_ledger": False},
+        {"ledger_name": "Input SGST @ 9%", "is_deemed_positive": "Yes", "amount": -63.0, "role": "tax", "is_party_ledger": False},
+        {"ledger_name": "Sundry Creditors", "is_deemed_positive": "No", "amount": 826.0, "role": "party", "is_party_ledger": True},
+    ]
+    inv_entries = [
+        {"stock_item_name": "Parker Pen", "ledger_name": "Office Equipment", "quantity": 1, "unit": "NOS", "rate": 500.0, "amount": 500.0},
+        {"stock_item_name": "Printer Ink Bottle", "ledger_name": "Purchases", "quantity": 2, "unit": "NOS", "rate": 100.0, "amount": 200.0},
+    ]
+    res = generate_voucher_xml_preview(
+        company_name="CLIENT CORP",
+        source_doc_id="v_inv_test",
+        voucher_type="Purchase",
+        voucher_date="20250901",
+        party_ledger="RAW VENDOR NAME",
+        ledger_entries=entries,
+        reference="INV-01",
+        narration="Mixed CapEx + OpEx",
+        snapshot=snap,
+        inventory_entries=inv_entries,
+    )
+    xml = res["xml"]
+    assert "<PARTYLEDGERNAME>Sundry Creditors</PARTYLEDGERNAME>" in xml
+    assert 'OBJVIEW="Invoice Voucher View"' in xml
+    assert "<ISINVOICE>Yes</ISINVOICE>" in xml
+    assert "<LEDGERENTRIES.LIST>" in xml
+    assert "<BATCHALLOCATIONS.LIST>" in xml
+    assert "<ALLINVENTORYENTRIES.LIST>" in xml
+    assert "<STOCKITEMNAME>Parker Pen</STOCKITEMNAME>" in xml
+    assert "<STOCKITEMNAME>Printer Ink Bottle</STOCKITEMNAME>" in xml
+    assert "<LEDGERNAME>Office Equipment</LEDGERNAME>" in xml
+    assert "<LEDGERNAME>Purchases</LEDGERNAME>" in xml
+
+    from engine.item_classifier import classify_line_item_expenditure
+    exp_air, _ = classify_line_item_expenditure("Air Filter Element B Type", hsn="84149019")
+    assert exp_air == "OPEX"
+
+    with pytest.raises(ValueError, match="Explicit user approval"):
+        create_tally_stock_item(
+            snapshot=snap, tally_cfg={"host": "localhost", "port": 9100},
+            stock_item_name="Parker Pen", base_units="NOS", approved_by_user=False,
+            snapshot_path=tmp_path / "s.json", audit_path=tmp_path / "a.jsonl",
+        )
+    with pytest.raises(ValueError, match="Duplicate stock item prevented"):
+        create_tally_stock_item(
+            snapshot=snap, tally_cfg={"host": "localhost", "port": 9100},
+            stock_item_name="printer ink bottle", base_units="NOS", approved_by_user=True,
+            snapshot_path=tmp_path / "s.json", audit_path=tmp_path / "a.jsonl",
+        )
+
+    sent_xmls = []
+    ok_res = create_tally_stock_item(
+        snapshot=snap, tally_cfg={"host": "localhost", "port": 9100},
+        stock_item_name="Parker Pen", base_units="NOS", approved_by_user=True,
+        snapshot_path=tmp_path / "s.json", audit_path=tmp_path / "a.jsonl",
+        post_fn=lambda x: (sent_xmls.append(x) or {"ok": True}),
+        sync_fn=lambda: {"ok": True, "snapshot": snap},
+    )
+    assert ok_res["ok"] is True and ok_res["created"] is True
+    assert any("&#4; Primary" in x for x in sent_xmls)
+    assert (tmp_path / "a.jsonl").exists()
+
+
+def test_multiline_stock_item_match_and_voucher_register_verify_fallback():
+    import xml.etree.ElementTree as ET
+    from tally_integration_poc.idempotency import classify_existing_vouchers, query_daybook_vouchers
+    from tally_integration_poc.ledger_mapper import map_stock_item_name
+
+    snap = {
+        "stock_items": [
+            {"stock_item_name": "Anabond - 909 (1.1kg)", "parent_group": "Primary", "base_units": "NOS"},
+            {"stock_item_name": "Anabond - 666 (310gms)", "parent_group": "Primary", "base_units": "NOS"},
+        ]
+    }
+    res_batch = map_stock_item_name("Anabond - 909 (1.1kg)\nBatch : 1 7908", snap)
+    assert res_batch["match_status"] == "MATCHED"
+    assert res_batch["matched_stock_item"] == "Anabond - 909 (1.1kg)"
+    assert res_batch["extracted_name"] == "Anabond - 909 (1.1kg)\nBatch : 1 7908"
+
+    res_hsn = map_stock_item_name("anabond 666 310gms\nHSN : 3506\nBatch : 5 8018", snap)
+    assert res_hsn["match_status"] == "MATCHED"
+    assert res_hsn["matched_stock_item"] == "Anabond - 666 (310gms)"
+
+    calls = []
+
+    def _mock_post_item_invoice(xml_p: str) -> dict:
+        calls.append(xml_p)
+        if "Filtered Vouchers By Date" in xml_p:
+            body = "<ENVELOPE><BODY><DESC><CMPINFO><VOUCHER>2</VOUCHER></CMPINFO></DESC><DATA><COLLECTION></COLLECTION></DATA></BODY></ENVELOPE>"
+            return {"ok": True, "root": ET.fromstring(body), "error": None}
+        assert "<ID>Voucher Register</ID>" in xml_p
+        assert "<VoucherTypeName>Purchase</VoucherTypeName>" in xml_p
+        reg_xml = (
+            "<ENVELOPE><BODY><DATA><TALLYMESSAGE>"
+            "<VOUCHER OBJVIEW='Invoice Voucher View' VCHTYPE='Purchase'>"
+            "<DATE>20250731</DATE><VOUCHERNUMBER>2</VOUCHERNUMBER>"
+            "<VOUCHERTYPENAME>Purchase</VOUCHERTYPENAME>"
+            "<REFERENCE>1342/25-26 | VOCR-E3FE46CF58F8</REFERENCE>"
+            "<LEDGERENTRIES.LIST><LEDGERNAME>Sundry Creditors</LEDGERNAME><AMOUNT>15340.00</AMOUNT></LEDGERENTRIES.LIST>"
+            "</VOUCHER>"
+            "</TALLYMESSAGE></DATA></BODY></ENVELOPE>"
+        )
+        return {"ok": True, "root": ET.fromstring(reg_xml), "error": None}
+
+    db = query_daybook_vouchers("Voucher OCR Standard", "20250731", post_fn=_mock_post_item_invoice, voucher_type="Purchase")
+    assert db["ok"] is True
+    assert len(db["vouchers"]) == 1
+    assert len(calls) == 2
+
+    cls = classify_existing_vouchers(
+        db["vouchers"],
+        voucher_uid="VOCR-E3FE46CF58F8",
+        date="20250731",
+        voucher_type="Purchase",
+        ledger_entries=[{"ledger_name": "Sundry Creditors", "is_deemed_positive": "No", "amount": 15340.0}],
+    )
+    assert cls["classification"] == "EXACT_MARKER_MATCH"
+    assert cls["matched_voucher_number"] == "2"
+
+    # When <CMPINFO><VOUCHER> is absent (legacy mock / 0 vouchers), Voucher Register fallback is skipped
+    calls_zero = []
+
+    def _mock_post_zero(xml_p: str) -> dict:
+        calls_zero.append(xml_p)
+        return {"ok": True, "root": ET.fromstring("<ENVELOPE><BODY><DATA><COLLECTION></COLLECTION></DATA></BODY></ENVELOPE>"), "error": None}
+
+    db_zero = query_daybook_vouchers("Voucher OCR Standard", "20250731", post_fn=_mock_post_zero, voucher_type="Purchase")
+    assert db_zero["ok"] is True and db_zero["vouchers"] == []
+    assert len(calls_zero) == 1
+
+
+def test_p0_p1_p2_sac_service_mixed_xml_validation_and_stock_aliases(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from decimal import Decimal
+    import xml.etree.ElementTree as ET
+    import pytest
+
+    from engine.accounting_prep import (
+        prepare_accounting_proposal,
+        validate_confirm_submission,
+        validate_inventory_entries_submission,
+    )
+    from engine.item_classifier import classify_item_nature, classify_line_item_expenditure
+    from tally_integration_poc.idempotency import build_voucher_xml_with_marker
+    from tally_integration_poc.ledger_mapper import (
+        load_approved_mappings,
+        map_stock_item_name,
+        save_approved_stock_item_mapping,
+    )
+    from tally_integration_poc.master_sync import sync_masters
+
+    # P1 & P2: Service vs Physical Good + Automotive spare modifiers + CAPEX_MIN_AMOUNT threshold
+    nat_sac, _ = classify_item_nature("Generator & UPS Annual Inspection", hsn_sac="998716", unit="NOS")
+    assert nat_sac == "SERVICE"
+    nat_hrs, _ = classify_item_nature("On-site Technical Support", unit="Hrs")
+    assert nat_hrs == "SERVICE"
+    nat_part, _ = classify_item_nature("Automotive Fuel Pump Replacement", hsn_sac="841330", unit="NOS")
+    assert nat_part == "PHYSICAL_GOOD"
+    exp_spare, _ = classify_line_item_expenditure("Automotive Fuel Pump Replacement", hsn="841330")
+    assert exp_spare == "OPEX"
+    exp_machine, _ = classify_line_item_expenditure("Industrial Air Compressor", amount=Decimal("45000"))
+    assert exp_machine == "CAPEX"
+
+    monkeypatch.setenv("CAPEX_MIN_AMOUNT", "5000")
+    exp_below, _ = classify_line_item_expenditure("Desktop Barcode Scanner", amount=Decimal("2500"))
+    assert exp_below == "OPEX"
+    exp_above, _ = classify_line_item_expenditure("Desktop Barcode Scanner", amount=Decimal("12000"))
+    assert exp_above == "CAPEX"
+    monkeypatch.delenv("CAPEX_MIN_AMOUNT", raising=False)
+
+    snap = {
+        "company_name": "Voucher OCR Standard",
+        "company_gstin": "33AAACV1234F1Z5",
+        "synced_at": datetime.now(timezone.utc).isoformat(),
+        "groups": [
+            {"group_name": "Primary", "parent_group": ""},
+            {"group_name": "Sundry Creditors", "parent_group": "Primary"},
+            {"group_name": "Purchase Accounts", "parent_group": "Primary"},
+            {"group_name": "Indirect Expenses", "parent_group": "Primary"},
+            {"group_name": "Fixed Assets", "parent_group": "Primary"},
+            {"group_name": "Duties & Taxes", "parent_group": "Primary"},
+            {"group_name": "Bank Accounts", "parent_group": "Primary"},
+        ],
+        "group_ancestors": {
+            "Sundry Creditors": ["Sundry Creditors", "Primary"],
+            "Purchase Accounts": ["Purchase Accounts", "Primary"],
+            "Indirect Expenses": ["Indirect Expenses", "Primary"],
+            "Fixed Assets": ["Fixed Assets", "Primary"],
+            "Duties & Taxes": ["Duties & Taxes", "Primary"],
+            "Bank Accounts": ["Bank Accounts", "Primary"],
+        },
+        "ledgers": [
+            {"ledger_name": "Sundry Creditors", "parent_group": "Sundry Creditors"},
+            {"ledger_name": "Purchases", "parent_group": "Purchase Accounts", "affects_stock": True},
+            {"ledger_name": "Repairs & Maintenance", "parent_group": "Indirect Expenses", "affects_stock": False},
+            {"ledger_name": "Office Equipment", "parent_group": "Fixed Assets", "affects_stock": False},
+            {"ledger_name": "Round Off", "parent_group": "Indirect Expenses", "affects_stock": False},
+            {"ledger_name": "Input CGST @ 9%", "parent_group": "Duties & Taxes"},
+            {"ledger_name": "Input SGST @ 9%", "parent_group": "Duties & Taxes"},
+            {"ledger_name": "Bank", "parent_group": "Bank Accounts"},
+        ],
+        "units": [{"unit_name": "NOS", "formal_name": "Numbers"}],
+        "stock_items": [
+            {"stock_item_name": "Anabond - 909 (1.1kg)", "parent_group": "Primary", "base_units": "NOS"},
+        ],
+        "voucher_types": [
+            {"voucher_type_name": "Purchase", "underlying_type": "Purchase", "is_active": True, "affects_stock": True},
+            {"voucher_type_name": "Payment", "underlying_type": "Payment", "is_active": True, "affects_stock": False},
+        ],
+    }
+
+    # P0 + P1: Mixed physical SKU + SAC 99xx service in prepare_accounting_proposal()
+    doc_mixed = {
+        "document_type": "Tax Invoice",
+        "fields": [
+            {"section": "Header", "original_label": "Invoice No", "generated_key": "invoice_no", "raw_value": "MIX-101"},
+            {"section": "Header", "original_label": "Invoice Date", "generated_key": "invoice_date", "raw_value": "2025-07-31"},
+            {"section": "Supplier", "original_label": "Supplier Name", "generated_key": "supplier_name", "raw_value": "AUTO GARAGE WORKS"},
+            {"section": "Buyer", "original_label": "Buyer Name", "generated_key": "buyer_name", "raw_value": "Voucher OCR Standard"},
+            {"section": "Totals", "original_label": "Grand Total", "generated_key": "total_amount", "raw_value": "10500.00"},
+        ],
+        "tables": [
+            {
+                "table_name": "Line Items",
+                "headers": ["Description", "HSN/SAC", "Qty", "Unit", "Rate", "Amount"],
+                "rows": [
+                    ["Anabond 909 Adhesive Tube", "3506", "5", "NOS", "2000.00", "10000.00"],
+                    ["Generator & Engine AMC Service", "998716", "1", "Job", "500.00", "500.00"],
+                ],
+            }
+        ],
+    }
+    prop = prepare_accounting_proposal(
+        batch_id="b_mix1", file_id="v_mix1", doc=doc_mixed, snapshot=snap,
+        tally_cfg={"company_name": "Voucher OCR Standard"}, approved_mappings={},
+    )
+    assert prop["stock_item_rows"][0]["item_nature"] == "PHYSICAL_GOOD"
+    assert prop["stock_item_rows"][1]["item_nature"] == "SERVICE"
+    assert prop["stock_item_rows"][1]["hsn_sac"] == "998716"
+    assert prop["stock_item_rows"][1]["expenditure_type"] == "OPEX"
+    assert prop["stock_item_rows"][1]["stock_item_mapping"]["match_status"] == "SERVICE_NO_STOCK"
+
+    # P0: Mixed XML with Stock Item (10000) + Non-stock Line (500) + Credit Round Off (0.10)
+    mixed_entries = [
+        {"ledger_name": "Purchases", "is_deemed_positive": "Yes", "is_party_ledger": False, "role": "expense_or_purchase", "amount": -10500.10},
+        {"ledger_name": "Round Off", "is_deemed_positive": "No", "is_party_ledger": False, "role": "round_off", "amount": 0.10},
+        {"ledger_name": "Sundry Creditors", "is_deemed_positive": "No", "is_party_ledger": True, "role": "party", "amount": 10500.00},
+    ]
+    inv_partial = [
+        {"stock_item_name": "Anabond - 909 (1.1kg)", "ledger_name": "Purchases", "quantity": 5.0, "unit": "NOS", "rate": 2000.0, "amount": 10000.0}
+    ]
+    xml_mixed = build_voucher_xml_with_marker(
+        company_name="Voucher OCR Standard",
+        date="20250731",
+        voucher_type="Purchase",
+        party_ledger="Sundry Creditors",
+        narration="Mixed Stock + Service",
+        ledger_entries=mixed_entries,
+        voucher_uid="VOCR-MIXED01",
+        reference="MIX-101",
+        inventory_entries=inv_partial,
+    )
+    root_xml = ET.fromstring(xml_mixed)
+    ledger_amounts = [
+        (el.findtext("LEDGERNAME"), el.findtext("AMOUNT"), el.findtext("ISDEEMEDPOSITIVE"))
+        for el in root_xml.findall(".//LEDGERENTRIES.LIST")
+    ]
+    assert ("Sundry Creditors", "10500.00", "No") in ledger_amounts
+    assert ("Purchases", "-500.10", "Yes") in ledger_amounts
+    assert ("Round Off", "0.10", "Yes") in ledger_amounts
+    inv_amounts = [el.findtext("AMOUNT") for el in root_xml.findall(".//ALLINVENTORYENTRIES.LIST")]
+    assert inv_amounts == ["-10000.00"]
+
+    # P0: validate_inventory_entries_submission catches unknown stock items, bad units, and allocation overflows
+    with pytest.raises(ValueError, match="does not exist in synced Tally Stock Items"):
+        validate_inventory_entries_submission(
+            [{"stock_item_name": "Non Existent", "ledger_name": "Purchases", "quantity": 1, "unit": "NOS", "amount": 100.0}],
+            snapshot=snap, voucher_type="Purchase", ledger_entries=mixed_entries,
+        )
+    with pytest.raises(ValueError, match="not found in synced Tally Units"):
+        validate_inventory_entries_submission(
+            [{"stock_item_name": "Anabond - 909 (1.1kg)", "ledger_name": "Purchases", "quantity": 1, "unit": "BOX", "amount": 100.0}],
+            snapshot=snap, voucher_type="Purchase", ledger_entries=mixed_entries,
+        )
+    with pytest.raises(ValueError, match="exceeds submitted ledger amount"):
+        validate_inventory_entries_submission(
+            [{"stock_item_name": "Anabond - 909 (1.1kg)", "ledger_name": "Purchases", "quantity": 5, "unit": "NOS", "amount": 12000.0}],
+            snapshot=snap, voucher_type="Purchase", ledger_entries=mixed_entries,
+        )
+
+    # P1: Payment control ledger fallback on Sundry Creditors when only control ledger exists
+    doc_pay = {
+        "document_type": "Payment Voucher",
+        "fields": [
+            {"section": "Header", "original_label": "Voucher Date", "generated_key": "voucher_date", "raw_value": "2025-07-31"},
+            {"section": "Header", "original_label": "Paid To", "generated_key": "paid_to", "raw_value": "AUTO GARAGE WORKS"},
+            {"section": "Header", "original_label": "Amount", "generated_key": "total_amount", "raw_value": "2500.00"},
+        ],
+    }
+    prop_pay = prepare_accounting_proposal(
+        batch_id="b_pay1", file_id="v_pay1", doc=doc_pay, snapshot=snap,
+        tally_cfg={"company_name": "Voucher OCR Standard"}, approved_mappings={},
+    )
+    assert prop_pay["proposed_voucher_type"] == "Payment"
+    assert prop_pay["ledger_rows"][0]["ledger"] == "Sundry Creditors"
+    assert prop_pay["ledger_rows"][0]["mapping"]["match_method"] == "standard_control_ledger"
+
+    # P2: Stock Item alias persistence via save_approved_stock_item_mapping + validate_confirm_submission
+    alias_path = tmp_path / "approved_mappings.json"
+    validate_confirm_submission(
+        batch_id="b_mix1", file_id="v_mix1", batch=None,
+        res={"extracted": doc_mixed, "status": "reviewed"},
+        snapshot=snap, tally_cfg={"company_name": "Voucher OCR Standard"},
+        require_review=False, voucher_type="Purchase", voucher_date="20250731",
+        party_ledger="Sundry Creditors", ledger_entries=mixed_entries,
+        approved_path=alias_path,
+        approved_stock_aliases=[{"extracted_name": "Anabond 909 Adhesive Tube", "target_stock_item": "Anabond - 909 (1.1kg)"}],
+        inventory_entries=inv_partial,
+    )
+    loaded_aliases = load_approved_mappings(alias_path)
+    si_alias_hit = map_stock_item_name("Anabond 909 Adhesive Tube", snap, approved_mappings=loaded_aliases)
+    assert si_alias_hit["match_status"] == "MATCHED"
+    assert si_alias_hit["match_method"] == "approved_stock_mapping"
+    assert si_alias_hit["matched_stock_item"] == "Anabond - 909 (1.1kg)"
+
+    # P1: master_sync records BOOKSFROM & AFFECTSSTOCK cleanly
+    def _mock_sync_post(xml_req: str) -> dict:
+        if "Sync Company Info" in xml_req:
+            return {"ok": True, "root": ET.fromstring("<ENVELOPE><BODY><DATA><COLLECTION><COMPANY NAME='C'><STARTINGFROM>20250401</STARTINGFROM><BOOKSFROM>20250501</BOOKSFROM></COMPANY></COLLECTION></DATA></BODY></ENVELOPE>")}
+        if "Sync Ledgers" in xml_req:
+            return {"ok": True, "root": ET.fromstring("<ENVELOPE><BODY><DATA><COLLECTION><LEDGER NAME='Purchases'><PARENT>Purchase Accounts</PARENT><AFFECTSSTOCK>Yes</AFFECTSSTOCK></LEDGER></COLLECTION></DATA></BODY></ENVELOPE>")}
+        return {"ok": True, "root": ET.fromstring("<ENVELOPE><BODY><DATA><COLLECTION></COLLECTION></DATA></BODY></ENVELOPE>")}
+
+    sync_out = sync_masters(company_name="C", save_snapshot=False, post_fn=_mock_sync_post)
+    assert sync_out["ok"] is True
+    assert sync_out["snapshot"]["books_from"] == "20250501"
+    assert sync_out["snapshot"]["ledgers"][0]["affects_stock"] is True
+
+
+def test_production_role_hsn_chapter_service_routing_and_company_suffixes():
+    from engine.accounting import interpret_and_validate_accounting
+    from engine.item_classifier import classify_and_map_line_item
+    from engine.transaction_grouping import ROLE_PRIMARY_INVOICE, classify_page_role, consolidate_transaction_pages
+
+    # 1. Non-standard invoice header ('Inv No.' / 'Invoice Type: TAX INVOICE') + Inward Checklist must always pick invoice as primary
+    checklist_page = {
+        "document_classification": {"page_role": "INWARD_CHECKLIST", "document_type": "Material Inward Check List"},
+        "fields": [
+            {"section": "Header", "original_label": "Document Title", "generated_key": "document_title", "raw_value": "MATERIAL INWARD CHECK LIST"},
+            {"section": "Check List Details", "original_label": "Purchase Entry Date", "generated_key": "purchase_entry_date", "raw_value": "2025-07-31"},
+            {"section": "Header", "original_label": "Bill To", "generated_key": "bill_to", "raw_value": "ACME WORKS PRIVATE LIMITED, CHENNAI"},
+        ],
+        "tables": [{"table_name": "Check List", "headers": ["Check", "Value"], "rows": [["Verified by", "User A"]]}],
+    }
+    invoice_page = {
+        "document_classification": {"page_role": "PRIMARY_INVOICE", "document_type": "Tax Invoice"},
+        "raw_ocr_text": "TAX INVOICE",
+        "fields": [
+            {"section": "Header", "original_label": "Company Name", "generated_key": "company_name", "raw_value": "BETA POWER SYSTEMS PVT. LTD."},
+            {"section": "Header", "original_label": "GSTIN", "generated_key": "gstin", "raw_value": "33AAACB1234F1Z5"},
+            {"section": "Header", "original_label": "Invoice Type", "generated_key": "invoice_type", "raw_value": "TAX INVOICE"},
+            {"section": "Invoice Metadata", "original_label": "Inv No.", "generated_key": "inv_no", "raw_value": "BP-25/901"},
+            {"section": "Invoice Metadata", "original_label": "Invoice Date", "generated_key": "invoice_date", "raw_value": "2025-07-31"},
+            {"section": "Addresses", "original_label": "Bill To", "generated_key": "bill_to", "raw_value": "ACME WORKS PRIVATE LIMITED NO. 10, INDUSTRIAL ESTATE"},
+            {"section": "Totals", "original_label": "Total", "generated_key": "total", "raw_value": "5900.00"},
+        ],
+        "tables": [
+            {
+                "table_name": "Items",
+                "headers": ["Description", "HSN/SAC", "Qty", "Unit", "Rate", "Amount"],
+                "rows": [
+                    ["Service Charges for Replacing Spares & Overhaul", "998717", "1", "nos", "5000.00", "5000.00"],
+                    ["CGST 9%", "", "", "", "", "450.00"],
+                    ["SGST 9%", "", "", "", "", "450.00"],
+                ],
+            }
+        ],
+    }
+    assert classify_page_role(invoice_page) == ROLE_PRIMARY_INVOICE
+    consol = consolidate_transaction_pages([checklist_page, invoice_page], document_id="doc_prod1")
+    assert consol["primary_role"] == ROLE_PRIMARY_INVOICE
+
+    # Corporate suffix normalization ('Pvt.Ltd.' == 'PRIVATE LIMITED')
+    interp = interpret_and_validate_accounting(
+        consol, client_company_name="ACME WORKS PVT.LTD.", client_company_gstin="33AAACA9999F1Z1"
+    )
+    assert interp["voucher_type_candidate"] == "Purchase"
+    assert interp["seller_name"] == "BETA POWER SYSTEMS PVT. LTD."
+    assert interp["total_amount"] == "5900.00"
+
+    # 2. SERVICE items never receive Purchase Accounts default bonus even when description mentions 'spares'
+    snap = {
+        "company_name": "ACME WORKS",
+        "group_ancestors": {
+            "Purchase Accounts": ["Purchase Accounts"],
+            "Indirect Expenses": ["Indirect Expenses"],
+            "Fixed Assets": ["Fixed Assets"],
+        },
+        "ledgers": [
+            {"ledger_name": "Purchases", "parent_group": "Purchase Accounts"},
+            {"ledger_name": "Repairs & Maintenance", "parent_group": "Indirect Expenses"},
+            {"ledger_name": "Freight & Packing", "parent_group": "Indirect Expenses"},
+            {"ledger_name": "Printing & Stationery", "parent_group": "Indirect Expenses"},
+        ],
+    }
+    svc_spares = classify_and_map_line_item(
+        description="Service Charges for Replacing Spares & Overhaul",
+        hsn="998717",
+        unit="nos",
+        voucher_type="Purchase",
+        snapshot=snap,
+    )
+    assert svc_spares["item_nature"] == "SERVICE"
+    assert svc_spares["ledger"] == "Repairs & Maintenance"
+
+    svc_pack = classify_and_map_line_item(
+        description="Packing and Forwarding Charges",
+        hsn="996521",
+        unit="",
+        voucher_type="Purchase",
+        snapshot=snap,
+    )
+    assert svc_pack["item_nature"] == "SERVICE"
+    assert svc_pack["ledger"] == "Freight & Packing"
+
+    good_ribbon = classify_and_map_line_item(
+        description="Thermal Transfer Printer Ribbon Roll",
+        hsn="96121010",
+        unit="Nos",
+        voucher_type="Purchase",
+        snapshot=snap,
+    )
+    assert good_ribbon["item_nature"] == "PHYSICAL_GOOD"
+    assert good_ribbon["ledger"] == "Printing & Stationery"
+
+
+
+

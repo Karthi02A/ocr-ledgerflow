@@ -1,6 +1,8 @@
 {
   "host": "localhost",
-  "port": 9000,
-  "company_name": "Voucher OCR Demo",
-  "mode": "Educational / Local"
+  "port": 9100,
+  "company_name": "Voucher OCR Standard",
+  "mode": "Educational / Local",
+  "client_company_name": "RLT INSTRUMENTATION PVT. LTD",
+  "client_company_gstin": "33AACCR8740B1ZP"
 }

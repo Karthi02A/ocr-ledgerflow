@@ -327,7 +327,7 @@
 
       <!-- SCREEN 4: ACCOUNTING PREPARATION -->
       <section id="screen-accounting" class="screen">
-        <div class="card">
+        <div class="card acc-top-card">
           <div class="toolbar-row">
             <div class="btn-group" style="flex:1;flex-wrap:wrap;">
               <select id="accBatchSelect" aria-label="Select Accounting Batch" style="min-width:170px;"></select>
@@ -336,126 +336,127 @@
             </div>
             <span id="accCompanyBadge" class="badge badge-info">Tally Master: Not Synced</span>
           </div>
+          <div class="acc-context-strip mt-12">
+            <div id="accCompanyContext" class="acc-context-inline muted">Select a batch and transaction to inspect Tally company &amp; party context.</div>
+            <div id="accCapabilitiesBar" class="acc-caps-inline"></div>
+          </div>
         </div>
 
-        <div id="accBody" class="two-col-grid acc-layout-grid">
-          <div class="stack-sm">
-            <div class="card">
-              <h2>1. Company &amp; Batch Context</h2>
-              <div id="accCompanyContext" class="hint">Select a batch and transaction to inspect Tally company &amp; client profile context.</div>
-              <div id="accCapabilitiesBar" class="stack-sm mt-12"></div>
-            </div>
+        <div id="accBody" class="acc-workspace">
+          <div id="accWarnings" class="stack-sm"></div>
 
-            <div class="card">
-              <h2>2. Transaction Details</h2>
-              <div class="form-grid">
-                <div class="field"><label>Transaction ID</label><input id="accTxId" type="text" readonly /></div>
-                <div class="field"><label>Voucher Type</label>
-                  <select id="accVoucherType">
-                    <option value="Purchase">Purchase</option>
-                    <option value="Sales">Sales</option>
-                    <option value="Payment">Payment</option>
-                    <option value="Receipt">Receipt</option>
-                    <option value="Contra">Contra</option>
-                    <option value="Journal">Journal</option>
-                    <option value="Debit Note">Debit Note</option>
-                    <option value="Credit Note">Credit Note</option>
-                    <option value="Unknown">Unknown (Select Type)</option>
-                  </select>
-                </div>
-                <div class="field"><label id="accDateLabel">Voucher Date (YYYYMMDD)</label><input id="accDate" type="text" placeholder="20260402" /></div>
-                <div class="field field-full"><label id="accPartyLabel">Party Ledger</label>
-                  <select id="accPartySelect" aria-label="Compatible Tally Party Ledgers" style="margin-bottom:4px;">
-                    <option value="__custom__">Use OCR / Custom Ledger Name</option>
-                  </select>
-                  <input id="accParty" type="text" list="tallyLedgerOptions" placeholder="Enter or select party ledger" />
-                </div>
-                <div class="field"><label id="accCounterLabel">Counter / Settlement Ledger</label><select id="accCounterSelect"><option value="">Auto-detect compatible ledger</option></select></div>
-                <div class="field"><label id="accRefLabel">Invoice / Reference No</label><input id="accRef" type="text" /></div>
-                <div class="field field-full"><label>Narration</label><input id="accNarration" type="text" /></div>
+          <div id="accDateDecisionCard" class="card acc-date-card hidden">
+            <div class="acc-date-head">
+              <div>
+                <strong>Governing Accounting Date</strong>
+                <span id="accDateDecisionSummary" class="hint" style="margin-left:8px;"></span>
               </div>
-              <datalist id="tallyLedgerOptions"></datalist>
-              <div id="accDateDecisionCard" class="hidden" style="margin-top:12px; padding:10px; border:1px solid var(--border, #d1d5db); border-radius:6px; background:var(--surface-alt, #f9fafb);">
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-                  <strong>Governing Accounting Date Decision</strong>
-                  <span id="accDateDecisionBadge" class="badge badge-warn">Pending Decision</span>
-                </div>
-                <div id="accDateDecisionSummary" class="hint" style="margin-bottom:8px;"></div>
-                <div class="table-scroll">
-                  <table class="data-table acc-date-table" style="margin-bottom:8px;">
-                    <thead>
-                      <tr><th>Select</th><th>Role</th><th>Date</th><th>Source Document</th><th>Field / Section</th></tr>
-                    </thead>
-                    <tbody id="accDateCandidatesBody"></tbody>
-                  </table>
-                </div>
-                <div style="display:flex; gap:8px; align-items:center;">
-                  <button type="button" id="btnAccConfirmDate" class="btn btn-primary btn-sm">Confirm Governing Date</button>
-                  <span id="accDateDecisionNote" class="hint"></span>
-                </div>
-              </div>
+              <span id="accDateDecisionBadge" class="badge badge-warn">Pending Decision</span>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table acc-date-table">
+                <thead>
+                  <tr><th>Select</th><th>Date</th><th>Extracted Role(s)</th><th>Source Document(s)</th></tr>
+                </thead>
+                <tbody id="accDateCandidatesBody"></tbody>
+              </table>
+            </div>
+            <div class="acc-date-actions">
+              <button type="button" id="btnAccConfirmDate" class="btn btn-primary btn-sm">Confirm Governing Date</button>
+              <span id="accDateDecisionNote" class="hint"></span>
             </div>
           </div>
 
-          <div class="stack-sm">
-            <div class="card">
-              <div class="card-header">
-                <h2>3. Ledger Mapping</h2>
+          <div class="card">
+            <div class="card-header">
+              <h2>Voucher Header &amp; Overrides</h2>
+              <div class="acc-meta-right">
+                <label class="hint" style="margin:0;">Tx:</label>
+                <input id="accTxId" type="text" class="acc-txid-inline" readonly />
+              </div>
+            </div>
+            <div class="acc-header-grid">
+              <div class="field"><label>Voucher Type</label>
+                <select id="accVoucherType">
+                  <option value="Purchase">Purchase</option>
+                  <option value="Sales">Sales</option>
+                  <option value="Payment">Payment</option>
+                  <option value="Receipt">Receipt</option>
+                  <option value="Contra">Contra</option>
+                  <option value="Journal">Journal</option>
+                  <option value="Debit Note">Debit Note</option>
+                  <option value="Credit Note">Credit Note</option>
+                  <option value="Unknown">Unknown (Select Type)</option>
+                </select>
+              </div>
+              <div class="field"><label id="accDateLabel">Voucher Date (YYYYMMDD)</label><input id="accDate" type="text" placeholder="20260402" /></div>
+              <div class="field"><label id="accRefLabel">Invoice / Reference No</label><input id="accRef" type="text" /></div>
+              <div class="field"><label id="accCounterLabel">Default Expense / Counter Override</label><select id="accCounterSelect"><option value="">Auto-detect per item</option></select></div>
+              <div class="field acc-span-2"><label id="accPartyLabel">Party Override (Optional — OCR / Tally)</label>
+                <div class="acc-party-pair">
+                  <select id="accPartySelect" aria-label="Compatible Tally Party Ledgers">
+                    <option value="__custom__">Use Auto / OCR Party</option>
+                  </select>
+                  <input id="accParty" type="text" list="tallyLedgerOptions" placeholder="Enter or select party ledger" />
+                </div>
+              </div>
+              <div class="field acc-span-2"><label>Narration</label><input id="accNarration" type="text" /></div>
+            </div>
+            <datalist id="tallyLedgerOptions"></datalist>
+          </div>
+
+          <div id="accStockSection" class="card hidden">
+            <div class="card-header">
+              <h2>Line Items &amp; Stock / Service Allocation</h2>
+              <span id="accStockModeBadge" class="badge badge-info">Accounting-Only</span>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table acc-stock-table">
+                <thead>
+                  <tr><th>Extracted Item</th><th>Qty / Unit</th><th>Rate / Amt (&#8377;)</th><th>Type &amp; Accounting Ledger</th><th>Tally Stock Item / Service</th><th>Status</th></tr>
+                </thead>
+                <tbody id="accStockBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="accMissingMastersCard" class="card hidden">
+            <div class="card-header">
+              <h2>Missing Ledger Resolution</h2>
+              <span class="badge badge-warn">Proposed (Not in Tally)</span>
+            </div>
+            <div id="accMissingMastersBody" class="stack-sm"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Tally Ledger Entries</h2>
+              <div style="display:flex;align-items:center;gap:10px;">
+                <span id="accTotalsLabel" class="muted" style="font-variant-numeric:tabular-nums;">Dr: 0.00 | Cr: 0.00</span>
                 <span id="accBalanceBadge" class="badge badge-muted">-</span>
               </div>
-              <div class="table-scroll">
-                <table class="data-table acc-ledger-table">
-                  <thead>
-                    <tr><th>Ledger</th><th>Group</th><th>Debit (&#8377;)</th><th>Credit (&#8377;)</th><th>Mapping Status</th></tr>
-                  </thead>
-                  <tbody id="accLedgerBody">
-                    <tr><td colspan="5" class="muted">Select a transaction and click Prepare / Map Ledgers.</td></tr>
-                  </tbody>
-                </table>
-              </div>
-              <div id="accStockSection" class="mt-12 hidden">
-                <div class="card-header" style="margin-bottom:6px;">
-                  <h3 style="margin:0;font-size:14px;">Extracted Line Items &amp; Tally Stock Mapping</h3>
-                  <span id="accStockModeBadge" class="badge badge-info">Accounting-Only</span>
-                </div>
-                <div class="table-scroll">
-                  <table class="data-table acc-stock-table">
-                    <thead>
-                      <tr><th>Extracted Item</th><th>Qty / Unit</th><th>Rate / Amt (&#8377;)</th><th>Tally Stock Item</th><th>Status</th></tr>
-                    </thead>
-                    <tbody id="accStockBody"></tbody>
-                  </table>
-                </div>
-              </div>
             </div>
+            <div class="table-scroll">
+              <table class="data-table acc-ledger-table">
+                <thead>
+                  <tr><th>Ledger</th><th>Group</th><th>Debit (&#8377;)</th><th>Credit (&#8377;)</th><th>Mapping Status</th></tr>
+                </thead>
+                <tbody id="accLedgerBody">
+                  <tr><td colspan="5" class="muted">Select a transaction and click Prepare / Map Ledgers.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
 
-            <div id="accMissingMastersCard" class="card hidden">
-              <div class="card-header">
-                <h2>4. Missing Ledger Resolution</h2>
-                <span class="badge badge-warn">Proposed (Not in Tally)</span>
+          <div class="card acc-action-bar">
+            <div class="toolbar-row">
+              <span class="hint" style="margin:0;">Preview the balanced TallyPrime XML or confirm directly to queue for Tally import.</span>
+              <div class="btn-group">
+                <button id="btnAccXmlPreview" type="button" class="btn btn-secondary" disabled>Preview Tally XML</button>
+                <button id="btnAccConfirm" class="btn btn-success" disabled>Confirm Ready for Tally</button>
               </div>
-              <div id="accMissingMastersBody" class="stack-sm"></div>
             </div>
-
-            <div class="card">
-              <div class="card-header">
-                <h2>5. Accounting Validation</h2>
-                <span id="accTotalsLabel" class="muted">Dr: 0.00 | Cr: 0.00</span>
-              </div>
-              <div id="accWarnings" class="stack-sm"></div>
-            </div>
-
-            <div class="card">
-              <h2>6. XML Preview &amp; Approval</h2>
-              <div class="toolbar-row">
-                <span class="hint">Preview balanced TallyPrime XML before confirming for import.</span>
-                <div class="btn-group">
-                  <button id="btnAccXmlPreview" type="button" class="btn btn-secondary" disabled>Preview Tally XML</button>
-                  <button id="btnAccConfirm" class="btn btn-success" disabled>Confirm Ready for Tally</button>
-                </div>
-              </div>
-              <pre id="accXmlPreviewPre" class="code-pre hidden mt-12"></pre>
-            </div>
+            <pre id="accXmlPreviewPre" class="code-pre hidden mt-12"></pre>
           </div>
         </div>
       </section>

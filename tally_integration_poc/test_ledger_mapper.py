@@ -184,8 +184,10 @@ def test_10_live_readonly_sync():
     assert snap["counts"]["voucher_types"] >= 1
     assert isinstance(snap.get("ledgers"), list) and len(snap["ledgers"]) == snap["counts"]["ledgers"]
     assert isinstance(snap.get("groups"), list) and len(snap["groups"]) == snap["counts"]["groups"]
-    r = map_ledger_name(extracted_name="m/s test supplier a", snapshot=snap, voucher_type="Purchase", role="party")
-    assert r["match_status"] == "MATCHED" and r["matched_ledger"] == "Test Supplier A"
+    cred = next((l["ledger_name"] for l in snap.get("ledgers", []) if l.get("parent_group") == "Sundry Creditors"), None)
+    if cred:
+        r = map_ledger_name(extracted_name=f"m/s {cred.lower()}", snapshot=snap, voucher_type="Purchase", role="party")
+        assert r["match_status"] == "MATCHED" and r["matched_ledger"] == cred
     print(f"LIVE SYNC PASS: company={snap['company_name']!r}, ledgers={snap['counts']['ledgers']}, synced_at={snap['synced_at']}")
     print("SAMPLE LIVE MAPPING OUTPUT:", json.dumps(r, indent=2))
 
